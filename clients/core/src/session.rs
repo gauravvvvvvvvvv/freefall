@@ -11,14 +11,15 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::backend::{AxAction, Backends};
-use crate::lines::{self, DrawLine, DrawShape, Line};
+use crate::backend::{AxAction, Backends, DrawOverlay};
+use crate::draw::{self, DrawScene, SceneDrawing};
+use crate::lines::{self, DrawLine, DrawShape, DrawTarget, Line};
 use crate::media::{self, MediaKind};
 use crate::owner;
 use crate::plan::{self, Mapping};
 use crate::privacy::{self, CaptureScope, FrameGuard, TargetBinding};
 use crate::protocol::*;
-use crate::safety::{self, ConfirmPolicy, Decision, InputArbiter, UserEvent};
+use crate::safety::{self, ConfirmPolicy, Decision, InputArbiter, UserEvent, UserEventKind, EVENT_TAG};
 use crate::transport::{Incoming, Transport};
 
 #[derive(Debug, Clone)]
@@ -28,6 +29,10 @@ pub struct ClientConfig {
     pub mode: Mode,
     pub scope: CaptureScope,
     pub drive_consent: bool,
+    /// The overlay renderer is running: advertise the `draw` capability.
+    /// Set by the runner only when a renderer actually started; the session
+    /// also requires the overlay itself before advertising.
+    pub draw: bool,
     pub confirm: ConfirmPolicy,
     /// `platform` in session.create (macos, windows, linux): the brain plans
     /// ctrl shortcuts on Windows and Linux. From the client name by default.
@@ -45,6 +50,7 @@ impl ClientConfig {
             mode: Mode::DryRun,
             scope: CaptureScope::FullScreen { display: 1 },
             drive_consent: false,
+            draw: false,
             confirm: ConfirmPolicy::Deny,
             platform: platform_of(client_name).map(str::to_string),
             owner_token: None,
@@ -148,10 +154,11 @@ pub struct Client<T: Transport> {
     pub log: Vec<String>,
     pub said: Vec<String>,
     pub labels: Vec<String>,
-    /// Guide drawings the brain asked for. Stored, not rendered: there is
-    /// no overlay yet and the `draw` capability is not advertised, so
-    /// these are acknowledged as stored-not-rendered, never as shown.
-    pub drawings: Vec<DrawLine>,
+    /// Guide drawings the brain asked for, with their placement. Painted by
+    /// the overlay when the client has one; otherwise stored and
+    /// acknowledged as stored-not-rendered, never as shown.
+    pub drawings: Vec<SceneDrawing>,
+    overlay: Option<Box<dyn DrawOverlay>>,
     pub results: Vec<CommandResult>,
     /// Local Windows diagnostics, kept separate from the session log and wire results.
     refusals: Vec<InputRefusal>,
@@ -183,6 +190,7 @@ impl<T: Transport> Client<T> {
             said: Vec::new(),
             labels: Vec::new(),
             drawings: Vec::new(),
+            overlay: None,
             results: Vec::new(),
             refusals: Vec::new(),
         }
@@ -219,6 +227,12 @@ impl<T: Transport> Client<T> {
         let mut capabilities = vec![CAPABILITIES[0].to_string()];
         if target_app.is_some() {
             capabilities.push(CAPABILITIES[1].to_string()); // element tables need a bound target
+        }
+        // `draw` only when the renderer actually started (cfg.draw is set
+        // from a live overlay, and the overlay must be here too). Not
+        // `draw.visible`: the overlay is excluded from captured frames.
+        if self.cfg.draw && self.overlay.is_some() {
+            capabilities.push("draw".to_string());
         }
         // The brain uses the first display until the frame metadata arrives.
         let mut displays = self.b.capture.displays();
@@ -530,7 +544,7 @@ impl<T: Transport> Client<T> {
         }
         let line = lines::parse(&c.line).map_err(|e| format!("bad_command: {e}"))?;
         if let Line::Draw(d) = &line {
-            return self.store_drawing(d.clone());
+            return self.store_drawing(d.clone(), Some(c));
         }
         if !line.posts_input() {
             return Ok(json!({ "via": "noop" }));
@@ -587,28 +601,226 @@ impl<T: Transport> Client<T> {
         }
     }
 
-    /// Keep a guide drawing (clear empties, a repeated @id replaces, at
-    /// most 24 kept with the oldest non-keep evicted first, per x-draw
-    /// client limits). Render stub: nothing is drawn on screen yet.
-    fn store_drawing(&mut self, d: DrawLine) -> Result<Value, String> {
+    /// The overlay renderer, when the client started one. The runner sets
+    /// this before `start`, so the `draw` capability is advertised only
+    /// with a live renderer behind it.
+    pub fn set_overlay(&mut self, overlay: Box<dyn DrawOverlay>) {
+        self.overlay = Some(overlay);
+    }
+
+    /// Global rect of the `#N` element a draw line names, from the table
+    /// the wire command references (or the latest table), mapped through
+    /// the frame that table was read from.
+    fn draw_element_rect(&self, c: Option<&WireCommand>, mapping: Option<Mapping>) -> Option<[f64; 4]> {
+        let m = mapping?;
+        let (table, n) = match c.and_then(|c| c.element.as_ref()) {
+            Some(r) => (r.table.as_str(), r.n),
+            None => return None,
+        };
+        let (_, elements) = self.tables.iter().find(|(t, _)| t == table)?;
+        let el = elements.iter().find(|e| e.n == Some(n))?;
+        let sx = m.region[2] / m.frame[0].max(1) as f64;
+        let sy = m.region[3] / m.frame[1].max(1) as f64;
+        Some([
+            m.region[0] + el.x as f64 * sx,
+            m.region[1] + el.y as f64 * sy,
+            el.w as f64 * sx,
+            el.h as f64 * sy,
+        ])
+    }
+
+    /// Secure-field rects (global) a new drawing must not paint over: the
+    /// overlay's own OS check plus, in Private mode, the bound target's
+    /// secure nodes from its accessibility tree (frames only, never values;
+    /// secure nodes are never in the element table). Err when Private mode
+    /// cannot read the tree: fail closed rather than paint unchecked.
+    fn secure_rects(&mut self, mapping: Option<Mapping>) -> Result<Vec<[f64; 4]>, String> {
+        let mut rects: Vec<[f64; 4]> = self
+            .overlay
+            .as_mut()
+            .map(|o| o.secure_rects())
+            .unwrap_or_default();
+        if let (Some(target), Some(m)) = (self.binding(), mapping) {
+            let tree = self
+                .b
+                .ax
+                .tree(target, m.region, m.frame)
+                .map_err(|_| "draw_secure_field".to_string())?;
+            fn collect(nodes: &[crate::privacy::AxNode], m: &Mapping, out: &mut Vec<[f64; 4]>) {
+                let sx = m.region[2] / m.frame[0].max(1) as f64;
+                let sy = m.region[3] / m.frame[1].max(1) as f64;
+                for n in nodes {
+                    if n.secure {
+                        out.push([
+                            m.region[0] + n.rect[0] as f64 * sx,
+                            m.region[1] + n.rect[1] as f64 * sy,
+                            n.rect[2] as f64 * sx,
+                            n.rect[3] as f64 * sy,
+                        ]);
+                    }
+                    collect(&n.children, m, out);
+                }
+            }
+            collect(&tree, &m, &mut rects);
+        }
+        Ok(rects)
+    }
+
+    fn scene(&self, secure: Vec<[f64; 4]>) -> DrawScene {
+        DrawScene { drawings: self.drawings.clone(), secure, now: self.now() }
+    }
+
+    /// Repaint the overlay from the stored drawings. No overlay: nothing.
+    fn show_drawings(&mut self, secure: Vec<[f64; 4]>) -> Result<(), String> {
+        let scene = self.scene(secure);
+        match &mut self.overlay {
+            Some(o) => o.show(&scene),
+            None => Ok(()),
+        }
+    }
+
+    /// Take every drawing down and tell the brain when the user did it.
+    fn clear_drawings(&mut self, by_user: bool) -> Result<(), String> {
+        if self.drawings.is_empty() {
+            if let Some(o) = &mut self.overlay {
+                o.clear();
+            }
+            return Ok(());
+        }
+        let ids: Vec<String> = self
+            .drawings
+            .iter()
+            .filter_map(|d| d.line.id.clone())
+            .take(32)
+            .collect();
+        self.drawings.clear();
+        if let Some(o) = &mut self.overlay {
+            o.clear();
+        }
+        if by_user && self.cfg.draw && self.overlay.is_some() {
+            let mut data = json!({ "kind": "cleared", "by": "user" });
+            if !ids.is_empty() {
+                data["ids"] = json!(ids);
+            }
+            self.send(ev::DRAW_EVENT, &data)?;
+        }
+        Ok(())
+    }
+
+    /// Keep a guide drawing and paint it: clear empties, erase removes, a
+    /// repeated @id replaces, at most 24 kept with the oldest non-keep
+    /// evicted first and at most 8 kept drawings (x-draw client limits).
+    /// With no overlay the drawing is stored and acknowledged as
+    /// stored-not-rendered, never as shown. A drawing that would paint
+    /// over a secure field is refused whole (`draw_secure_field`) and the
+    /// previous scene stays up.
+    fn store_drawing(&mut self, d: DrawLine, c: Option<&WireCommand>) -> Result<Value, String> {
+        let rendered = self.overlay.is_some();
         if d.shape == DrawShape::Clear {
-            self.drawings.clear();
-            return Ok(json!({ "via": "noop", "draw": "cleared_not_rendered" }));
+            self.clear_drawings(false)?;
+            return Ok(if rendered {
+                json!({ "via": "overlay", "draw": "cleared" })
+            } else {
+                json!({ "via": "noop", "draw": "cleared_not_rendered" })
+            });
         }
+        if let DrawShape::Erase { rect } = d.shape {
+            let before = self.drawings.len();
+            match (&d.id, rect) {
+                (Some(id), _) => self.drawings.retain(|old| old.line.id.as_ref() != Some(id)),
+                (None, Some((x, y, w, h))) => {
+                    // Erase what the frame rect overlaps, in global terms.
+                    let mapping = self.draw_mapping(c);
+                    let area = mapping.map(|m| {
+                        let sx = m.region[2] / m.frame[0].max(1) as f64;
+                        let sy = m.region[3] / m.frame[1].max(1) as f64;
+                        [m.region[0] + x as f64 * sx, m.region[1] + y as f64 * sy, w as f64 * sx, h as f64 * sy]
+                    });
+                    if let Some(area) = area {
+                        self.drawings.retain(|old| {
+                            !draw::render_one(old)
+                                .is_some_and(|s| draw::overlaps(s.bounds(), area))
+                        });
+                    }
+                }
+                (None, None) => return Err("bad_command: erase needs @id or a rect".into()),
+            }
+            let removed = before - self.drawings.len();
+            self.show_drawings(Vec::new())?;
+            return Ok(if rendered {
+                json!({ "via": "overlay", "draw": "erased", "removed": removed,
+                        "drawings": self.drawings.len() })
+            } else {
+                json!({ "via": "noop", "draw": "erased_not_rendered", "removed": removed,
+                        "drawings": self.drawings.len() })
+            });
+        }
+        let mapping = self.draw_mapping(c);
+        let element = match d.shape.target() {
+            Some(DrawTarget::Element { .. }) => self.draw_element_rect(c, mapping),
+            _ => None,
+        };
+        let scene_drawing = SceneDrawing {
+            line: d.clone(),
+            mapping,
+            element,
+            created: self.now(),
+        };
+        let secure = if rendered {
+            let secure = self.secure_rects(mapping)?;
+            if draw::hits_secure(&scene_drawing, &secure) {
+                return Err("draw_secure_field".into());
+            }
+            secure
+        } else {
+            Vec::new()
+        };
+        let snapshot = self.drawings.clone();
         if let Some(id) = &d.id {
-            self.drawings.retain(|old| old.id.as_ref() != Some(id));
+            self.drawings.retain(|old| old.line.id.as_ref() != Some(id));
         }
-        if self.drawings.len() >= 24 {
-            match self.drawings.iter().position(|old| !old.keep) {
+        if d.keep && self.drawings.iter().filter(|old| old.line.keep).count() >= draw::MAX_KEPT {
+            self.drawings = snapshot;
+            return Err("draw_limit".into());
+        }
+        if self.drawings.len() >= draw::MAX_DRAWINGS {
+            match self.drawings.iter().position(|old| !old.line.keep) {
                 Some(i) => {
                     self.drawings.remove(i);
                 }
-                None => return Err("draw_limit".into()),
+                None => {
+                    self.drawings = snapshot;
+                    return Err("draw_limit".into());
+                }
             }
         }
-        self.drawings.push(d);
-        Ok(json!({ "via": "noop", "draw": "stored_not_rendered",
-                   "drawings": self.drawings.len() }))
+        self.drawings.push(scene_drawing);
+        if let Err(e) = self.show_drawings(secure) {
+            self.drawings = snapshot;
+            let _ = self.show_drawings(Vec::new());
+            return Err(e);
+        }
+        Ok(if rendered {
+            json!({ "via": "overlay", "draw": "rendered", "drawings": self.drawings.len() })
+        } else {
+            json!({ "via": "noop", "draw": "stored_not_rendered",
+                    "drawings": self.drawings.len() })
+        })
+    }
+
+    /// The mapping of the frame a draw line was written for, else the
+    /// latest frame's.
+    fn draw_mapping(&self, c: Option<&WireCommand>) -> Option<Mapping> {
+        let seq = c.and_then(|c| c.frame_seq.or(c.seq));
+        match seq {
+            Some(seq) => self
+                .frames
+                .iter()
+                .find(|(s, _)| *s == seq)
+                .map(|(_, m)| *m)
+                .or_else(|| self.frames.back().map(|(_, m)| *m)),
+            None => self.frames.back().map(|(_, m)| *m),
+        }
     }
 
     /// Let go of every key and button the agent holds (drive mode), as a stop
@@ -755,6 +967,15 @@ impl<T: Transport> Client<T> {
     /// guide mode (the user keeps working elsewhere there). Esc twice applies
     /// in every mode. Both let go of whatever the agent holds.
     pub fn on_user_event(&mut self, e: UserEvent) -> Result<Decision, String> {
+        // One Esc clears every drawing (x-draw), whatever else it does;
+        // Esc twice still stops everything below. The agent's own tagged
+        // Esc never clears.
+        if e.tag != EVENT_TAG
+            && matches!(e.kind, UserEventKind::KeyDown { escape: true })
+            && !self.drawings.is_empty()
+        {
+            self.clear_drawings(true)?;
+        }
         let interrupts = !matches!(self.cfg.mode, Mode::Background | Mode::Guide);
         let busy = interrupts && (!self.queue.is_empty() || !self.b.input.held().is_empty());
         let d = self.arbiter.observe(e, busy);
@@ -814,6 +1035,9 @@ impl<T: Transport> Client<T> {
 impl<T: Transport> Drop for Client<T> {
     fn drop(&mut self) {
         let _ = self.release_input();
+        if let Some(o) = &mut self.overlay {
+            o.clear();
+        }
     }
 }
 
@@ -848,7 +1072,7 @@ mod tests {
         cfg.mode = Mode::Guide;
         let mut c = Client::new(cfg, transport, crate::fakes::backends(None).0);
         let draw = |c: &mut Client<_>, line: &str| match parse(line).unwrap() {
-            Line::Draw(d) => c.store_drawing(d),
+            Line::Draw(d) => c.store_drawing(d, None),
             other => panic!("{line}: {other:?}"),
         };
         let ack = draw(&mut c, "circle 10 10 5 @a").unwrap();
@@ -859,5 +1083,75 @@ mod tests {
         assert_eq!(c.drawings.len(), 2);
         draw(&mut c, "clear").unwrap();
         assert!(c.drawings.is_empty());
+    }
+    #[test]
+    fn with_an_overlay_drawings_render_secure_refuses_and_esc_clears() {
+        use crate::lines::parse;
+        use crate::transport::{Incoming, Transport, mem_pair};
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        use std::time::Duration;
+
+        #[derive(Default)]
+        struct FakeOverlay {
+            scenes: Rc<RefCell<Vec<usize>>>,
+            clears: Rc<RefCell<u32>>,
+            secure: Vec<[f64; 4]>,
+        }
+        impl DrawOverlay for FakeOverlay {
+            fn show(&mut self, scene: &DrawScene) -> Result<(), String> {
+                // The real renderer refuses a scene over a secure rect.
+                draw::render_list(scene)?;
+                self.scenes.borrow_mut().push(scene.drawings.len());
+                Ok(())
+            }
+            fn clear(&mut self) {
+                *self.clears.borrow_mut() += 1;
+            }
+            fn secure_rects(&mut self) -> Vec<[f64; 4]> {
+                self.secure.clone()
+            }
+        }
+
+        let (transport, mut brain) = mem_pair();
+        let mut cfg = ClientConfig::new("test");
+        cfg.mode = Mode::Guide;
+        cfg.draw = true;
+        let mut c = Client::new(cfg, transport, crate::fakes::backends(None).0);
+        let scenes = Rc::new(RefCell::new(Vec::new()));
+        let clears = Rc::new(RefCell::new(0));
+        c.set_overlay(Box::new(FakeOverlay {
+            scenes: scenes.clone(),
+            clears: clears.clone(),
+            // A password field at global 0,0 200x24; no frame was captured,
+            // so frame-pixel drawings have no mapping and cannot paint.
+            secure: vec![[0.0, 0.0, 200.0, 24.0]],
+        }));
+        // Give the session a frame mapping as capture_once would.
+        c.frames.push_back((1, Mapping { region: [0.0, 0.0, 1280.0, 800.0], frame: [1280, 800] }));
+        let draw = |c: &mut Client<_>, line: &str| match parse(line).unwrap() {
+            Line::Draw(d) => c.store_drawing(d, None),
+            other => panic!("{line}: {other:?}"),
+        };
+        let ack = draw(&mut c, "circle 900 600 30 @ok").unwrap();
+        assert_eq!(ack["via"], "overlay");
+        assert_eq!(ack["draw"], "rendered");
+        // Over the password field: refused, previous scene stays.
+        assert_eq!(draw(&mut c, "highlight 10 5 100 20"), Err("draw_secure_field".into()));
+        assert_eq!(c.drawings.len(), 1);
+        assert_eq!(*scenes.borrow(), [1]);
+        // One Esc clears and says so; the session itself keeps running.
+        let esc = UserEvent { kind: UserEventKind::KeyDown { escape: true }, tag: 0, t: 10.0 };
+        assert_eq!(c.on_user_event(esc).unwrap(), Decision::Ignore);
+        assert!(c.drawings.is_empty());
+        assert_eq!(*clears.borrow(), 1);
+        let Ok(Some(Incoming::Text(text))) = brain.recv(Duration::from_secs(1)) else {
+            panic!("no draw.event");
+        };
+        let v: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v["type"], "draw.event");
+        assert_eq!(v["data"]["kind"], "cleared");
+        assert_eq!(v["data"]["by"], "user");
+        assert_eq!(v["data"]["ids"][0], "ok");
     }
 }

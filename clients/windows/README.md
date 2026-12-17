@@ -55,6 +55,7 @@ $env:CARGO_TARGET_DIR = "C:\ft"
 | Act, background | `InvokePattern`, `TogglePattern`, `SelectionItemPattern`, `ExpandCollapsePattern`, `ValuePattern.SetValue`, `SetFocus`; raw lines as messages posted to the target's own windows (`WindowFromPoint` checked against the target; keys go to the target thread's focus window, or, when Windows reports none because the app is in the background, its caret window, active window, then topmost window). The pointer never moves. Shortcuts with modifiers need drive mode. | `uia.rs` (`plan_act`), `background.rs`, `winlist.rs` (`first_window`) |
 | Act, drive | `SendInput`, every record tagged `EVENT_TAG` in `dwExtraInfo`; typed text goes one character per call with a 15 ms pause at every length (one burst lost and repeated characters in Windows 11 Notepad, and squeezing long lines down to 6 ms still corrupted 2,000-character runs, public #939); the brain refuses a Drive `type` line over 1,000 characters (about 15 s) and tells the model to split it; before each character after the first, a user key or button press, a scroll, lost hooks, a held modifier or another window in front stops the line and lets go of held keys; refused while the user holds left or right Shift, Ctrl, Alt or Win (keys the agent holds itself are left out); in Private mode every point and press must be on the target's window and keys go out only while it is in front; punctuation through `VkKeyScanExW` on the foreground layout | `keys.rs` (`drive`, `pace_typing`, `modifier_guard`, `require_on_target`) |
 | Held keys and buttons | what the agent holds (`hold control`, `hold mouse`) is tracked and let go of on Esc twice, takeover, `release all`, a `SendInput` that Windows cuts short (including a character left half typed) and exit; `computer.input.nack` lists what was released | core `plan::Held`, `Input::release_all`; `keys.rs` |
+| Guide overlay | layered click-through window per display, `UpdateLayeredWindow` per-pixel alpha, GDI+ shapes and label tags, `WDA_EXCLUDEFROMCAPTURE`; `draw` advertised only with the renderer running; one Esc clears drawings (`draw.event`) | `overlay.rs`, core `draw.rs` (render list, secure-field refusal, fade) |
 | Esc twice, takeover | `WH_KEYBOARD_LL` and `WH_MOUSE_LL` on their own thread, never swallowing input; the session polls them between brain messages and before every command; if the hook loop fails (`GetMessageW` returns -1) the session stops as if Esc was pressed twice | `hooks.rs`, core `safety.rs`, `session.rs` (`poll_user`) |
 
 Esc twice stops the session in every mode. Takeover (user input interrupting
@@ -74,11 +75,30 @@ still stopping it. The drive fixes above are tested with fakes on any OS
 and, on the Windows runner, by `tests/e2e_windows.rs`; a real-desktop run
 is still owed.
 
-Guide drawing lines (`point`, `circle`, `arrow`, `highlight`, `clear`,
-with labels, `@id`, `keep`, `color=`) parse in the shared core and are
-stored by the session, but there is no overlay renderer yet, so the
-client does not advertise the `draw` capability and acknowledges them as
-stored-not-rendered, never as shown.
+Guide drawing lines (`point`, `circle`, `arrow`, `highlight`/`box`,
+`ellipse`, `line`, `label`, `step`, `erase`, `clear`, with labels, `@id`,
+`keep`, `color=`, `width=`) are painted by a guide overlay: one
+transparent, click-through, always-on-top layered window per display
+(GDI+ into a per-pixel-alpha DIB, `UpdateLayeredWindow`), excluded from
+capture with `WDA_EXCLUDEFROMCAPTURE` so drawings never appear in frames
+sent to the brain. The client advertises the `draw` capability only when
+the renderer actually started; if it cannot (no display, capture
+exclusion refused) drawings are acknowledged as stored-not-rendered,
+never as shown. One Esc clears every drawing and sends `draw.event`
+cleared; Esc twice still stops everything. Non-`keep` drawings fade
+after about 6 seconds; at most 24 drawings, 8 of them kept. A drawing
+that would paint over a secure field is refused whole
+(`draw_secure_field`): in Private mode every secure field of the bound
+target is checked from its accessibility tree, and in every mode the
+focused password field is checked (frame only, never a value). In
+full-screen mode a non-focused password field of another app is not read
+(accessibility reads stay bound to the target), so that check cannot
+cover it. `stroke`/`card`/`text`/`pen`/`marker`/`answer` are not parsed
+yet and are refused as bad commands for the brain to replan. Element
+drawings use the element frame from the table they were written against;
+they do not follow the element if it moves. The renderer is type-checked
+for Windows and its geometry is unit-tested on any OS; painting on a real
+desktop still needs verification there.
 
 The session sends `platform: "windows"` in `session.create`, so the brain plans
 ctrl shortcuts (`cmd` is the Windows key there), the safety gate confirms

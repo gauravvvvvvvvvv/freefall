@@ -10,7 +10,10 @@
 //! inspect/say/done/note/task/point ...   (no input: acknowledged as noop)
 //! point X Y ["label"] | point #N ["label"]     (Guide: show, never act)
 //! circle X Y R ["label"] | circle #N           arrow X1 Y1 X2 Y2 ["label"]
-//! highlight X Y W H ["label"] | highlight #N   clear
+//! highlight X Y W H ["label"] | highlight #N   ellipse X Y W H | ellipse #N
+//! line X1 Y1 X2 Y2   label X Y "text" | label #N "text"
+//! step K X Y ["label"] | step K #N ["label"]   erase @id | erase X Y W H
+//! clear
 //! draw options: @id, keep, color=NAME|#RRGGBB[AA] (a bare colour name works)
 //! ```
 //!
@@ -19,13 +22,12 @@
 //! `type hello` arrive like that and must mean here what the brain checked.
 //! Element lines always arrive in the form above.
 //!
-//! Draw lines (above) parse into [`DrawLine`] and are stored by the session,
-//! but there is no overlay renderer yet: the client does NOT send the `draw`
-//! capability, so the brain sends only `point` and the v1 ink lines, and the
-//! session acknowledges them as stored-not-rendered, never as shown. The
-//! remaining x-draw shapes (box/ellipse/line/stroke/step/label/card/text/
-//! pen/marker/erase/answer), an overlay per display, secure-field checks
-//! and `draw.event` come with the renderer.
+//! Draw lines (above) parse into [`DrawLine`]. A client whose overlay
+//! renderer started advertises the `draw` capability and acknowledges them
+//! as rendered (`via: overlay`); without a renderer the session stores them
+//! and acknowledges stored-not-rendered, never as shown. The remaining
+//! x-draw shapes (stroke/card/text/pen/marker/answer) are not parsed yet:
+//! they are refused as bad commands and the brain replans.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Button {
@@ -96,8 +98,8 @@ pub enum Line {
     NoInput {
         verb: String,
     },
-    /// Guide drawing: never posts input. Parsed and stored; not rendered
-    /// yet (no `draw` capability is advertised).
+    /// Guide drawing: never posts input. Rendered by the client's overlay
+    /// when it has one; otherwise stored and acknowledged as not shown.
     Draw(DrawLine),
 }
 
@@ -133,6 +135,36 @@ pub enum DrawShape {
         size: Option<(i64, i64)>,
         label: Option<String>,
     },
+    Ellipse {
+        target: DrawTarget,
+        size: Option<(i64, i64)>,
+        label: Option<String>,
+    },
+    /// `arrow #N`: the renderer starts the arrow outside the element.
+    ArrowTo {
+        target: DrawTarget,
+        label: Option<String>,
+    },
+    /// A plain segment: an arrow without the head.
+    Segment {
+        x1: i64,
+        y1: i64,
+        x2: i64,
+        y2: i64,
+    },
+    Label {
+        target: DrawTarget,
+        text: String,
+    },
+    Step {
+        k: u32,
+        target: DrawTarget,
+        label: Option<String>,
+    },
+    /// `erase @id` (id on the line) or `erase X Y W H` (rect in frame px).
+    Erase {
+        rect: Option<(i64, i64, i64, i64)>,
+    },
     Clear,
 }
 
@@ -143,6 +175,25 @@ pub struct DrawLine {
     pub id: Option<String>,
     pub keep: bool,
     pub color: Option<String>,
+    /// `width=1..24` points for outlines and lines; None: the default.
+    pub width: Option<u32>,
+}
+
+impl DrawShape {
+    /// The place the shape names, when it names one (not arrow/segment
+    /// coordinates, erase or clear).
+    pub fn target(&self) -> Option<DrawTarget> {
+        match self {
+            DrawShape::Point { target, .. }
+            | DrawShape::Circle { target, .. }
+            | DrawShape::Highlight { target, .. }
+            | DrawShape::Ellipse { target, .. }
+            | DrawShape::ArrowTo { target, .. }
+            | DrawShape::Label { target, .. }
+            | DrawShape::Step { target, .. } => Some(*target),
+            _ => None,
+        }
+    }
 }
 
 pub const MAX_DRAW_LABEL_CHARS: usize = 120;
@@ -317,7 +368,7 @@ pub fn parse(line: &str) -> Result<Line, String> {
     if verb == "focus" || (matches!(verb, "press" | "click" | "type") && rest.starts_with('#')) {
         return element(verb, right, rest);
     }
-    if matches!(verb, "circle" | "arrow" | "highlight" | "box" | "clear")
+    if matches!(verb, "circle" | "arrow" | "highlight" | "box" | "ellipse" | "line" | "label" | "step" | "erase" | "clear")
         || (verb == "point" && !rest.starts_with(['"', '\'']))
     {
         return draw(verb, rest).map(Line::Draw);
@@ -449,11 +500,12 @@ struct DrawTail {
     id: Option<String>,
     keep: bool,
     color: Option<String>,
+    width: Option<u32>,
 }
 
 /// The options after draw geometry: ["label"] [@id] [keep] [color=NAME].
 fn draw_tail(toks: &[String]) -> Result<DrawTail, String> {
-    let mut tail = DrawTail { label: None, id: None, keep: false, color: None };
+    let mut tail = DrawTail { label: None, id: None, keep: false, color: None, width: None };
     for t in toks {
         let low = t.to_ascii_lowercase();
         if is_quoted(t) {
@@ -472,6 +524,24 @@ fn draw_tail(toks: &[String]) -> Result<DrawTail, String> {
                 || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
             {
                 return Err("bad draw @id".into());
+            }
+            tail.id = Some(id.to_string());
+        } else if let Some(w) = low.strip_prefix("width=") {
+            tail.width = Some(
+                w.parse::<u32>()
+                    .ok()
+                    .filter(|w| (1..=24).contains(w))
+                    .ok_or("draw width is 1 to 24")?,
+            );
+        } else if low == "straight" || low.starts_with("icon=") || low.starts_with("speed=") {
+            // Accepted per x-draw; this renderer draws straight arrows and
+            // no SF Symbols, and has no ink pacing yet.
+        } else if let Some(id) = low.strip_prefix("id=") {
+            if id.is_empty()
+                || id.len() > 24
+                || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            {
+                return Err("bad draw id".into());
             }
             tail.id = Some(id.to_string());
         } else if low == "keep" {
@@ -505,9 +575,11 @@ fn draw_coord(tok: Option<&String>) -> Result<i64, String> {
     }
 }
 
-/// point/circle/arrow/highlight/box/clear, per protocol `x-draw` (v1 lines
-/// plus the element and label forms). Other x-draw shapes are not parsed
-/// yet; the brain only sends them to clients advertising `draw`.
+/// The draw verbs this client parses, per protocol `x-draw`: the v1 lines
+/// plus point/ellipse/line/label/step/erase and the element and label
+/// forms. stroke/card/text/pen/marker/answer are not parsed yet; the brain
+/// only sends them to clients advertising `draw`, and a refusal here is
+/// feedback it replans from, never input.
 fn draw(verb: &str, rest: &str) -> Result<DrawLine, String> {
     let toks = draw_tokens(rest)?;
     let finish = |shape, tail: DrawTail| DrawLine {
@@ -515,6 +587,7 @@ fn draw(verb: &str, rest: &str) -> Result<DrawLine, String> {
         id: tail.id,
         keep: tail.keep,
         color: tail.color,
+        width: tail.width,
     };
     if verb == "clear" {
         if !toks.is_empty() {
@@ -522,10 +595,39 @@ fn draw(verb: &str, rest: &str) -> Result<DrawLine, String> {
         }
         return Ok(finish(DrawShape::Clear, draw_tail(&[])?));
     }
-    // Element form: verb #N [label] [options] (arrow keeps coordinates).
+    if verb == "erase" {
+        // erase @id, or erase X Y W H.
+        if let Some(id) = toks.first().and_then(|t| t.strip_prefix('@')) {
+            if toks.len() != 1 || id.is_empty() {
+                return Err("erase needs @id or X Y W H".into());
+            }
+            let tail = draw_tail(&toks)?;
+            return Ok(finish(DrawShape::Erase { rect: None }, tail));
+        }
+        let v: Vec<i64> = (0..4).map(|i| draw_coord(toks.get(i))).collect::<Result<_, _>>()?;
+        if toks.len() != 4 || v[2] == 0 || v[3] == 0 {
+            return Err("erase needs @id or X Y W H".into());
+        }
+        return Ok(finish(
+            DrawShape::Erase { rect: Some((v[0], v[1], v[2], v[3])) },
+            draw_tail(&[])?,
+        ));
+    }
+    // step K ...: the badge number comes before the place.
+    let (step_k, toks) = if verb == "step" {
+        let k = draw_coord(toks.first())?;
+        if !(1..=99).contains(&k) {
+            return Err("step needs K from 1 to 99".into());
+        }
+        (Some(k as u32), toks[1..].to_vec())
+    } else {
+        (None, toks)
+    };
+    // Element form: verb #N [label] [options]. Arrow to an element is
+    // placed by the renderer from the element frame, like macOS.
     if let Some(first) = toks.first().filter(|t| t.starts_with('#')) {
-        if verb == "arrow" {
-            return Err("arrow #N is not parsed yet; use coordinates".into());
+        if matches!(verb, "line") {
+            return Err("line #N is not a draw line; use coordinates".into());
         }
         let (n, tail) = element_id(first)?;
         if !tail.is_empty() {
@@ -536,6 +638,13 @@ fn draw(verb: &str, rest: &str) -> Result<DrawLine, String> {
         let shape = match verb {
             "point" => DrawShape::Point { target, label: tail.label.clone() },
             "circle" => DrawShape::Circle { target, r: None, label: tail.label.clone() },
+            "ellipse" => DrawShape::Ellipse { target, size: None, label: tail.label.clone() },
+            "arrow" => DrawShape::ArrowTo { target, label: tail.label.clone() },
+            "label" => DrawShape::Label {
+                target,
+                text: tail.label.clone().ok_or("label needs \"text\"")?,
+            },
+            "step" => DrawShape::Step { k: step_k.unwrap(), target, label: tail.label.clone() },
             _ => DrawShape::Highlight { target, size: None, label: tail.label.clone() },
         };
         return Ok(finish(shape, tail));
@@ -544,12 +653,15 @@ fn draw(verb: &str, rest: &str) -> Result<DrawLine, String> {
         (0..k).map(|i| draw_coord(toks.get(i))).collect()
     };
     let (shape, used) = match verb {
-        "point" => {
+        "point" | "label" | "step" => {
             let v = nums(2)?;
-            (DrawShape::Point {
-                target: DrawTarget::Point { x: v[0], y: v[1] },
-                label: None,
-            }, 2)
+            let target = DrawTarget::Point { x: v[0], y: v[1] };
+            let shape = match verb {
+                "point" => DrawShape::Point { target, label: None },
+                "label" => DrawShape::Label { target, text: String::new() },
+                _ => DrawShape::Step { k: step_k.unwrap(), target, label: None },
+            };
+            (shape, 2)
         }
         "circle" => {
             let v = nums(3)?;
@@ -566,17 +678,23 @@ fn draw(verb: &str, rest: &str) -> Result<DrawLine, String> {
             let v = nums(4)?;
             (DrawShape::Arrow { x1: v[0], y1: v[1], x2: v[2], y2: v[3], label: None }, 4)
         }
+        "line" => {
+            let v = nums(4)?;
+            (DrawShape::Segment { x1: v[0], y1: v[1], x2: v[2], y2: v[3] }, 4)
+        }
         _ => {
-            // highlight / box
+            // highlight / box / ellipse
             let v = nums(4)?;
             if v[2] == 0 || v[3] == 0 {
                 return Err("highlight needs width and height above 0".into());
             }
-            (DrawShape::Highlight {
-                target: DrawTarget::Point { x: v[0], y: v[1] },
-                size: Some((v[2], v[3])),
-                label: None,
-            }, 4)
+            let target = DrawTarget::Point { x: v[0], y: v[1] };
+            let shape = if verb == "ellipse" {
+                DrawShape::Ellipse { target, size: Some((v[2], v[3])), label: None }
+            } else {
+                DrawShape::Highlight { target, size: Some((v[2], v[3])), label: None }
+            };
+            (shape, 4)
         }
     };
     let tail = draw_tail(toks.get(used..).unwrap_or(&[]))?;
@@ -591,7 +709,17 @@ fn draw(verb: &str, rest: &str) -> Result<DrawLine, String> {
         DrawShape::Highlight { target, size, .. } => {
             DrawShape::Highlight { target, size, label: tail.label.clone() }
         }
-        DrawShape::Clear => DrawShape::Clear,
+        DrawShape::Ellipse { target, size, .. } => {
+            DrawShape::Ellipse { target, size, label: tail.label.clone() }
+        }
+        DrawShape::Label { target, .. } => DrawShape::Label {
+            target,
+            text: tail.label.clone().ok_or("label needs \"text\"")?,
+        },
+        DrawShape::Step { k, target, .. } => {
+            DrawShape::Step { k, target, label: tail.label.clone() }
+        }
+        other => other,
     };
     Ok(finish(shape, tail))
 }
@@ -779,6 +907,41 @@ mod tests {
             label: None
         });
         assert_eq!(draw("clear").shape, DrawShape::Clear);
+        assert_eq!(
+            draw("ellipse #2").shape,
+            DrawShape::Ellipse { target: DrawTarget::Element { n: 2 }, size: None, label: None }
+        );
+        assert_eq!(
+            draw("line 1 2 3 4 width=6").shape,
+            DrawShape::Segment { x1: 1, y1: 2, x2: 3, y2: 4 }
+        );
+        assert_eq!(draw("line 1 2 3 4 width=6").width, Some(6));
+        assert_eq!(
+            draw(r#"label #4 "Save""#).shape,
+            DrawShape::Label { target: DrawTarget::Element { n: 4 }, text: "Save".into() }
+        );
+        assert_eq!(
+            draw(r#"step 2 10 20 "then""#).shape,
+            DrawShape::Step {
+                k: 2,
+                target: DrawTarget::Point { x: 10, y: 20 },
+                label: Some("then".into())
+            }
+        );
+        assert_eq!(
+            draw("arrow #5").shape,
+            DrawShape::ArrowTo { target: DrawTarget::Element { n: 5 }, label: None }
+        );
+        let erased = draw("erase @a1");
+        assert_eq!(erased.shape, DrawShape::Erase { rect: None });
+        assert_eq!(erased.id.as_deref(), Some("a1"));
+        assert_eq!(
+            draw("erase 0 0 10 10").shape,
+            DrawShape::Erase { rect: Some((0, 0, 10, 10)) }
+        );
+        for bad in ["step 0 1 2", "step 100 1 2", "label 1 2", "erase", "line 1 2 3"] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
         assert!(!parse("circle 1 1 5").unwrap().posts_input(), "guide drawing never acts");
         // point "text" is the pointer-lane instruction, still no-input.
         assert_eq!(

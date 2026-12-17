@@ -15,6 +15,11 @@
 //!   EVENT_TAG only in drive mode, refused while a modifier is held ([`keys`]).
 //! - user monitor: low-level keyboard and mouse hooks; Esc twice stops
 //!   everything, user input takes over ([`hooks`], `win::monitor`).
+//! - guide overlay: one transparent click-through window per display
+//!   painting point/circle/arrow/highlight/ellipse/line/label/step with
+//!   labels, excluded from capture; one Esc clears the drawings. The
+//!   `draw` capability is advertised only when the renderer started
+//!   ([`overlay`], `win::overlay`).
 //!
 //! Everything that decides something is OS-neutral and tested on any OS.
 //! The `win` module only calls the Windows APIs and is compiled on Windows
@@ -25,6 +30,7 @@ pub mod brain;
 pub mod frame;
 pub mod hooks;
 pub mod keys;
+pub mod overlay;
 pub mod uia;
 pub mod winlist;
 
@@ -50,7 +56,7 @@ pub fn disclosure(a: &Args) -> String {
     };
     format!(
         "Freefall is sharing {what} with the brain at {} until this run ends. \
-         Windows draws a yellow border around what is shared. Press Esc twice to stop everything. \
+         Windows draws a yellow border around what is shared. Press Esc twice to stop everything; one Esc clears guide drawings. \
          Esc twice may not reach Freefall while a window running as administrator has focus; \
          click another window first, or close this terminal to stop.",
         a.brain
@@ -136,6 +142,17 @@ fn real(a: &Args, owner_token: Option<String>, output: impl FnMut(String)) -> Re
     let target = a.private.as_deref().map(win::find_target).transpose()?;
     let backends = win::backends(target, a.mode == freefall_client_core::protocol::Mode::Background)?;
     let monitor = win::monitor::Monitor::start()?;
+    // The guide overlay: if it cannot start (no display, capture
+    // exclusion refused), the session runs without the draw capability
+    // and drawings are acknowledged as not shown, never as rendered.
+    let overlay: Option<Box<dyn freefall_client_core::backend::DrawOverlay>> =
+        match win::overlay::WinOverlay::start() {
+            Ok(o) => Some(Box::new(o)),
+            Err(e) => {
+                eprintln!("guide overlay unavailable: {e}");
+                None
+            }
+        };
     let hooks = RunHooks {
         // Unused without --private (full screen binds nothing).
         target: target.unwrap_or(FAKE_TARGET),
@@ -143,6 +160,7 @@ fn real(a: &Args, owner_token: Option<String>, output: impl FnMut(String)) -> Re
         user_events: Box::new(move || monitor.drain()),
         // What is shared, printed once the user said yes.
         consent: Some(Gate::terminal(a.yes).sharing(disclosure(a))),
+        overlay,
         owner_token,
     };
     runner::run_with_output(CLIENT_NAME, a, backends, hooks, output)
@@ -154,6 +172,7 @@ fn real(a: &Args, owner_token: Option<String>, _: impl FnMut(String)) -> Result<
         target: FAKE_TARGET,
         user_events: Box::new(Vec::new),
         consent: Some(Gate::terminal(a.yes)),
+        overlay: None,
         owner_token,
     };
     Err("the real Windows backends run on Windows only; use --fake here".into())

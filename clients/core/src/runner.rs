@@ -13,7 +13,7 @@
 
 use std::time::{Duration, Instant};
 
-use crate::backend::Backends;
+use crate::backend::{Backends, DrawOverlay};
 use crate::consent;
 use crate::disclosure;
 use crate::fakes;
@@ -191,6 +191,11 @@ pub struct RunHooks {
     /// The consent step before the first frame. None only for `--fake`
     /// runs, which send the fixture frame, never this computer's screen.
     pub consent: Option<consent::Gate>,
+    /// The guide overlay renderer, when the client started one. Some: the
+    /// session advertises the `draw` capability and paints drawings.
+    /// None (headless, fake, Linux for now): drawings are stored and
+    /// acknowledged as not shown.
+    pub overlay: Option<Box<dyn DrawOverlay>>,
     /// The owner token of the brain this run started itself (Windows starts
     /// the bundled brain). None: the token a launcher put in the environment
     /// for this brain URL, if any (`owner::from_env`).
@@ -205,6 +210,7 @@ impl RunHooks {
             target: FAKE_TARGET,
             user_events: Box::new(Vec::new),
             consent: None,
+            overlay: None,
             owner_token: None,
         }
     }
@@ -276,9 +282,14 @@ pub fn run_with_output(
             name: name.clone(),
         };
     }
+    // A live renderer is the only thing that earns the draw capability.
+    cfg.draw = hooks.overlay.is_some();
     let t = WsTransport::connect(&a.brain, Duration::from_secs(5))?;
     let mut c = Client::new(cfg, t, backends);
     c.set_user_monitor(hooks.user_events);
+    if let Some(overlay) = hooks.overlay {
+        c.set_overlay(overlay);
+    }
     let created = c.start(Duration::from_secs(5))?;
     output(format!("session {} with {}", created.session, created.brain));
     if verified {

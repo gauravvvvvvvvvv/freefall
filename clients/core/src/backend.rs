@@ -1,6 +1,7 @@
 //! The OS seams. Each client implements these for its platform; `fakes`
 //! implements them for tests on any OS.
 
+use crate::draw::DrawScene;
 use crate::plan::PlannedEvent;
 use crate::privacy::{AxNode, CapturePlan, ProcessProbe, TargetBinding, WindowInfo};
 use crate::protocol::{AxElement, DisplayInfo, Mode};
@@ -89,4 +90,24 @@ pub struct Backends {
     pub ax: Box<dyn Accessibility>,
     pub input: Box<dyn Input>,
     pub probe: Box<dyn ProcessProbe>,
+}
+
+/// The guide overlay: paints the session's drawings on screen, never posts
+/// input. A client that has one running advertises the `draw` capability;
+/// without one, drawings are stored and acknowledged as not shown.
+///
+/// `show` receives the whole scene on every change and repaints from it
+/// (the render list is `crate::draw::render_list`); Err is the wire error
+/// (`draw_secure_field`, `draw_paused`, ...). `clear` takes every drawing
+/// down (one Esc, session end). Implementations fade non-keep drawings
+/// themselves after `crate::draw::FADE_AFTER_S`.
+pub trait DrawOverlay {
+    fn show(&mut self, scene: &DrawScene) -> Result<(), String>;
+    fn clear(&mut self);
+    /// Global rects of secure fields the OS can name right now (frame only,
+    /// never a value), checked before a drawing is stored. The session adds
+    /// the bound target's secure fields from its accessibility tree.
+    fn secure_rects(&mut self) -> Vec<[f64; 4]> {
+        Vec::new()
+    }
 }
