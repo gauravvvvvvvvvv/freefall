@@ -31,13 +31,11 @@
   "resources": {
    "agent/muse_agent.py": "agent/muse_agent.py"
   },
-  "windows": {
-   "wix": {
-    "fragmentPaths": [
-     "../../../packaging/zero-setup.wxs"
-    ]
-   }
-  }
+  "windows": {},
+  "icon": [
+   "icons/icon.ico",
+   "icons/icon.png"
+  ]
  },
  "identifier": "run.freefall.windows",
  "productName": "Freefall",
