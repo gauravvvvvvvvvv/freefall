@@ -27,7 +27,7 @@ AUDIT = os.path.join(os.path.dirname(os.path.abspath(__file__)),
 
 requests = queue.Queue()      # planner requests waiting for Muse
 replies = {}                  # id -> queue of reply text
-state = {"proc": None, "approved": False, "last_log": []}
+state = {"proc": None, "approved": False, "last_log": [], "pending": None}
 lock = threading.Lock()
 
 def audit(event, **kw):
@@ -82,6 +82,10 @@ class H(BaseHTTPRequestHandler):
                 self.send_json(req)
             except queue.Empty:
                 self.send_json({"type": "none"})
+        elif self.path == "/muse/pairing-pending":
+            self.send_json({"pending": state["pending"],
+                            "approved": state["approved"],
+                            "allowed": sorted(ALLOWED)})
         elif self.path == "/muse/status":
             self.send_json({"ok": True, "allowed": sorted(ALLOWED),
                             "task_running": state["proc"] is not None
@@ -101,6 +105,16 @@ class H(BaseHTTPRequestHandler):
             q.put(m.get("lines", ""))
             audit("planner_reply", id=m.get("id"), lines=m.get("lines"))
             return self.send_json({"ok": True})
+        if self.path == "/muse/pairing-decision":
+            m = self.body()
+            if m.get("approve"):
+                state["approved"] = True
+                audit("session_approved", allowed=sorted(ALLOWED),
+                      scopes=m.get("scopes"))
+            else:
+                audit("session_denied", pending=state["pending"])
+            state["pending"] = None
+            return self.send_json({"ok": True, "approved": state["approved"]})
         if self.path == "/muse/task":
             return self.task(self.body())
         if self.path == "/muse/stop":
@@ -148,14 +162,14 @@ class H(BaseHTTPRequestHandler):
             if state["proc"] and state["proc"].poll() is None:
                 return self.send_json({"error": "task_running"}, 409)
             if not state["approved"] and not FAKE_CMD:
-                print(f"\n[agent] Muse wants to run: mode={mode} "
-                      f"text={m.get('text')!r} private={m.get('private')}")
-                ans = input("[agent] approve this session? [y/N] ").strip().lower()
-                if ans != "y":
-                    audit("session_denied", mode=mode)
-                    return self.send_json({"error": "denied_by_user"}, 403)
-                state["approved"] = True
-                audit("session_approved", allowed=sorted(ALLOWED))
+                # No terminal prompt: the shell app shows an approval
+                # pill; Muse retries the task after approval.
+                state["pending"] = {"mode": mode, "text": m.get("text"),
+                                    "private": m.get("private"),
+                                    "requested_scopes": sorted(ALLOWED)}
+                audit("pairing_pending", mode=mode, text=m.get("text"))
+                return self.send_json({"error": "pairing_pending",
+                                       "pending": state["pending"]}, 202)
             if FAKE_CMD:
                 cmd = FAKE_CMD.split()
             else:

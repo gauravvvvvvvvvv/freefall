@@ -8,7 +8,20 @@ product Freefall, identifier `run.freefall.windows`, main + overlay
 windows, MSI target). Signing facts checked against Microsoft docs and
 vendor prices, December 2026; re-check before buying anything.
 
-## 1. One MSI, four payloads
+## 0. Zero manual setup (rule, 17 December 2026)
+
+The user runs the installer and opens Freefall. That is all. No saving
+scripts, editing config.toml, terminal approvals, firewall prompts, or
+env-var keys. Full step-by-step mapping in `ZERO-SETUP.md`; WiX
+fragment in `zero-setup.wxs` (agent sidecar payload, private-profile
+firewall rule created by installer, Start Menu shortcut to shell,
+autostart-to-tray registry entry, clean uninstall). First run and
+every launch, the shell self-heals: writes config (Muse planner
+no-key default), creates data dirs, starts brain+agent hidden,
+surfaces pairing/confirmations as in-app pills, doctor auto-fixes
+dead sidecars and missing config.
+
+## 1. One MSI, five payloads
 
 Keep upstream's proven shape and add the shell. Do not switch to Tauri's
 bundler as the source of truth: upstream's `build-msi.ps1` + `Freefall.wxs`
@@ -26,6 +39,7 @@ UpgradeCode `8CE23E8A-...` so MajorUpgrade replaces the preview cleanly):
     bin\freefall-brain.cmd    launcher copy (as today)
     brain\python\           signed embeddable CPython (pinned, as today)
     brain\...               brain package + hash-locked deps
+    agent\muse_agent.py     planner agent sidecar (shell-started, hidden)
     freefall.cmd            Start menu entry -> now launches Freefall.exe
                             (keep the console flow behind --console)
     freefall-brain.cmd
@@ -190,7 +204,7 @@ for secrets, every failure carries a fix, required vs optional).
 | Models | config parses, planner provider named, provider key **present** (env or Credential Manager target name only, value never read or shown), local model endpoint reachable if configured, Muse planner agent reachable if chosen |
 | Voice | mic device present (WASAPI enumeration, no recording), mic privacy permission, local-stt extra imports, speech model files present + hash ok, TTS voice available |
 | Display | monitor count/DPI, Graphics Capture available (probe frame discarded), overlay window can be created click-through |
-| Remote | Tailscale installed/connected (private link), relay reachable outbound WSS, no inbound firewall rule required (agent dials out; flag if a broad inbound allow exists), paired consoles list + expiry |
+| Remote | Tailscale installed/connected (private link), relay reachable outbound WSS, installer-created private-profile rule for agent port 8795 present (no user prompt; flag any broad/public allow), paired consoles list + expiry |
 | Safety | dry-run default on, Drive consent state, confirmation policy, audit log writable |
 
 Doctor never captures a frame for display, never records audio, never

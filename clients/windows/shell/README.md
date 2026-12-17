@@ -34,11 +34,19 @@ Wired to `relay-prototype/muse_agent.py`: `GET /muse/status`,
 `POST /muse/reply`, with graceful offline state. Settings/history persist
 in localStorage for the prototype.
 
-Stub / shell-side still: pairing-code validation and session approval UI
-(agent terminal approves today), confirmation requests from the brain
-(pill UI exists, no agent endpoint yet), Credential Manager, agent live endpoint + WASAPI mic streaming/playback with barge-in,
-global push-to-talk, spoken replies, transparent overlay window,
-tray icon, auto-update, start-at-login, settings sync to brain config.
-Note: muse_agent.py sends no CORS headers, so a browser page on another
-origin cannot read its responses until the agent adds them (the Tauri
-shell and same-origin serving are unaffected).
+Zero manual setup (see ../packaging/ZERO-SETUP.md): installer ships
+shell+brain+client+planner agent, creates the private-profile firewall
+rule, Start Menu shortcut and autostart-to-tray. On first run and every
+launch the shell writes config itself (Muse planner no-key default),
+starts brain+agent as hidden sidecars, stores keys in Credential
+Manager, and shows pairing approval as an in-app pill. Rust commands:
+setup_first_run, write_config, agent_start/stop/status, brain_start/stop,
+pairing_pending/decide, doctor_run (auto-fix), store_key/key_present/
+delete_key. Frontend calls autoSetup() on load and polls pairing.
+
+Stub / unbuilt still: agent pairing endpoints
+(/muse/pairing-pending, /muse/pairing-decision) do not exist in
+muse_agent.py yet, shell surfaces the error and never fakes approval;
+Tauri Windows build untested (tray, autostart, Credential Manager,
+WASAPI mic probe, capture probe); agent live endpoint + WASAPI
+streaming/playback; confirmation endpoint from brain; auto-update.

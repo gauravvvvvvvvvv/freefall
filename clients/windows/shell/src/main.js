@@ -5,10 +5,10 @@
 // popover and the browser remote console. Wired to muse_agent.py where endpoints exist:
 //   GET  /muse/status  POST /muse/task  POST /muse/stop
 //   GET  /muse/next    POST /muse/reply
-// Everything else (pairing validation, confirmations, settings sync,
-// Credential Manager, overlay window, voice capture) is shell-side and
-// marked stub in the UI/report. Settings persist in localStorage for the
-// prototype; API keys are never persisted here.
+// Zero manual setup: in the Tauri shell, first run auto-writes config,
+// starts brain+agent sidecars and surfaces pairing as an in-app pill
+// (see packaging/ZERO-SETUP.md). Browser console keeps graceful offline
+// state. API keys are never persisted here.
 const $ = (id) => document.getElementById(id);
 const LS_SETTINGS = "freefall.settings.v1";
 const LS_HISTORY = "freefall.history.v1";
@@ -29,6 +29,45 @@ const DEFAULTS = {
 let settings = load(LS_SETTINGS, DEFAULTS);
 let history = load(LS_HISTORY, []);
 let agentOnline = false;
+const tauriInvoke = window.__TAURI__?.core?.invoke || null;
+async function shell(cmd, args = {}) {
+  if (!tauriInvoke) return null;
+  try { return await tauriInvoke(cmd, args); }
+  catch (e) { logLine("shell " + cmd + " failed: " + e); return null; }
+}
+// First run / every launch self-heal: config + sidecars, no terminal.
+async function autoSetup() {
+  const r = await shell("setup_first_run", {
+    provider: settings.provider === "muse" ? "openai-compatible" : settings.provider,
+    model: settings.provider === "muse" ? "muse" : settings.model,
+    baseUrl: settings.provider === "muse"
+      ? "http://127.0.0.1:8795/v1" : settings.baseUrl });
+  if (r) logLine("auto-setup: " + r);
+  pairingPollLoop();
+}
+// Pairing approval pill: replaces terminal y/N forever.
+let pairingPolling = false;
+async function pairingPollLoop() {
+  if (pairingPolling) return; pairingPolling = true;
+  while (true) {
+    try {
+      const raw = tauriInvoke ? await shell("pairing_pending")
+        : JSON.stringify(await api("/muse/pairing-pending", null, 3500));
+      const req = raw ? JSON.parse(raw) : null;
+      if (req?.id) await new Promise((resolve) => {
+        showConfirm(`Pairing request from ${req.label || "console"}: ` +
+          `scopes ${(req.scopes || []).join(", ")}` +
+          (req.fingerprint ? `, key ${req.fingerprint}` : ""),
+          async (ok) => {
+            await shell("pairing_decide", { id: req.id, approve: ok,
+              scopes: (req.scopes || []).join(",") });
+            resolve();
+          });
+      });
+    } catch { /* agent offline or endpoint not landed yet */ }
+    await new Promise((r) => setTimeout(r, 4000));
+  }
+}
 let plannerId = null;
 let pollingPlanner = false;
 
@@ -811,8 +850,12 @@ function startOnboarding(force = false) {
   $("onboarding").classList.remove("hidden");
   renderOnboarding();
 }
-function endOnboarding() {
+async function endOnboarding() {
   localStorage.setItem(LS_ONBOARDED, "1");
+  const key = document.querySelector("#ob-key")?.value.trim();
+  if (key) await shell("store_key",
+    { vendor: settings.provider, key }); // Credential Manager only
+  await autoSetup();
   $("onboarding").classList.add("hidden");
   saveSettings(); renderMode(); refreshStatus();
 }
@@ -1028,6 +1071,7 @@ function init() {
   renderMode();
   renderHistory();
   setCompanion("idle");
+  autoSetup();
   refreshStatus();
   setInterval(refreshStatus, 6000);
   if (!localStorage.getItem(LS_ONBOARDED)) startOnboarding();
