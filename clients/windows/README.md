@@ -6,7 +6,7 @@ WebSocket like the macOS app does.
 
 ```
 freefall-windows [--brain ws://127.0.0.1:8765/v1/session] [--text "..."]
-                 [--mode dry-run|background|guide] [--private APP] [--seconds N]
+                 [--mode dry-run|background|guide|drive] [--allow-drive] [--private APP] [--display N] [--seconds N]
 freefall-windows --fake ...      # fake backends, any OS: nothing captured or touched
 ```
 
@@ -67,11 +67,18 @@ has focus: Windows does not pass input meant for an elevated window to a
 non-elevated process's hooks. Click a normal window first, or close the
 terminal running `freefall-windows`. The client says so before the first frame.
 
-Drive mode needs a consent UI the headless binary does not have, so
-`freefall-windows` refuses `--mode drive` today (TODO in
-`clients/core/src/runner.rs`). The drive fixes above are tested with fakes on
-any OS and, on the Windows runner, by `tests/e2e_windows.rs`; none has run on
-a real desktop yet.
+Drive mode is refused by default. `--allow-drive` (or
+`FREEFALL_ALLOW_DRIVE=1`) is the explicit consent: only then does
+`--mode drive` run, with a warning printed first and Esc twice / takeover
+still stopping it. The drive fixes above are tested with fakes on any OS
+and, on the Windows runner, by `tests/e2e_windows.rs`; a real-desktop run
+is still owed.
+
+Guide drawing lines (`point`, `circle`, `arrow`, `highlight`, `clear`,
+with labels, `@id`, `keep`, `color=`) parse in the shared core and are
+stored by the session, but there is no overlay renderer yet, so the
+client does not advertise the `draw` capability and acknowledges them as
+stored-not-rendered, never as shown.
 
 The session sends `platform: "windows"` in `session.create`, so the brain plans
 ctrl shortcuts (`cmd` is the Windows key there), the safety gate confirms
@@ -80,10 +87,14 @@ the Windows shell deny rules.
 
 Coordinates: the client is per-monitor DPI aware (v2), so global points are
 physical pixels and every display reports scale 1. Full-screen capture uses
-the primary monitor (display 1). At startup, `--private APP` picks the monitor
-showing the largest part of the app's topmost visible window. It stays on
-that monitor for the session. If you move the app to another monitor, start
-a new session there.
+the primary monitor (display 1) unless `--display N` picks another monitor
+(the capture backend already streams any enumerated monitor; an unknown
+display number is refused before connecting). At startup, `--private APP`
+picks the monitor showing the largest part of the app's topmost visible
+window. It stays on that monitor for the session. If you move the app to
+another monitor, start a new session there. There is no graphical app
+picker yet: `--private` takes the executable name, and a miss lists the
+visible windows considered.
 
 ## Tests
 

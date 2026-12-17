@@ -12,7 +12,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::backend::{AxAction, Backends};
-use crate::lines::{self, Line};
+use crate::lines::{self, DrawLine, DrawShape, Line};
 use crate::media::{self, MediaKind};
 use crate::owner;
 use crate::plan::{self, Mapping};
@@ -148,6 +148,10 @@ pub struct Client<T: Transport> {
     pub log: Vec<String>,
     pub said: Vec<String>,
     pub labels: Vec<String>,
+    /// Guide drawings the brain asked for. Stored, not rendered: there is
+    /// no overlay yet and the `draw` capability is not advertised, so
+    /// these are acknowledged as stored-not-rendered, never as shown.
+    pub drawings: Vec<DrawLine>,
     pub results: Vec<CommandResult>,
     /// Local Windows diagnostics, kept separate from the session log and wire results.
     refusals: Vec<InputRefusal>,
@@ -178,6 +182,7 @@ impl<T: Transport> Client<T> {
             log: Vec::new(),
             said: Vec::new(),
             labels: Vec::new(),
+            drawings: Vec::new(),
             results: Vec::new(),
             refusals: Vec::new(),
         }
@@ -218,8 +223,7 @@ impl<T: Transport> Client<T> {
         // The brain uses the first display until the frame metadata arrives.
         let mut displays = self.b.capture.displays();
         if self.cfg.platform.as_deref() == Some("windows")
-            && let CaptureScope::Private { display, .. } = self.cfg.scope
-            && let Some(index) = displays.iter().position(|d| d.id == display)
+            && let Some(index) = displays.iter().position(|d| d.id == self.cfg.scope.display())
         {
             displays[..=index].rotate_right(1);
         }
@@ -525,6 +529,9 @@ impl<T: Transport> Client<T> {
             return Err("bad_command: stopped by the user".into());
         }
         let line = lines::parse(&c.line).map_err(|e| format!("bad_command: {e}"))?;
+        if let Line::Draw(d) = &line {
+            return self.store_drawing(d.clone());
+        }
         if !line.posts_input() {
             return Ok(json!({ "via": "noop" }));
         }
@@ -578,6 +585,30 @@ impl<T: Transport> Client<T> {
                 Err(e)
             }
         }
+    }
+
+    /// Keep a guide drawing (clear empties, a repeated @id replaces, at
+    /// most 24 kept with the oldest non-keep evicted first, per x-draw
+    /// client limits). Render stub: nothing is drawn on screen yet.
+    fn store_drawing(&mut self, d: DrawLine) -> Result<Value, String> {
+        if d.shape == DrawShape::Clear {
+            self.drawings.clear();
+            return Ok(json!({ "via": "noop", "draw": "cleared_not_rendered" }));
+        }
+        if let Some(id) = &d.id {
+            self.drawings.retain(|old| old.id.as_ref() != Some(id));
+        }
+        if self.drawings.len() >= 24 {
+            match self.drawings.iter().position(|old| !old.keep) {
+                Some(i) => {
+                    self.drawings.remove(i);
+                }
+                None => return Err("draw_limit".into()),
+            }
+        }
+        self.drawings.push(d);
+        Ok(json!({ "via": "noop", "draw": "stored_not_rendered",
+                   "drawings": self.drawings.len() }))
     }
 
     /// Let go of every key and button the agent holds (drive mode), as a stop
@@ -806,5 +837,27 @@ mod tests {
         assert_eq!(refusal_hint(&[]), None, "nothing to post");
         let mixed = [planned("click 1 1"), planned("press a")].concat();
         assert_eq!(refusal_hint(&mixed), None, "both families: no guess");
+    }
+
+    #[test]
+    fn drawings_are_stored_not_rendered_and_clear_empties_them() {
+        use crate::lines::parse;
+        use crate::transport::mem_pair;
+        let (transport, _brain) = mem_pair();
+        let mut cfg = ClientConfig::new("test");
+        cfg.mode = Mode::Guide;
+        let mut c = Client::new(cfg, transport, crate::fakes::backends(None).0);
+        let draw = |c: &mut Client<_>, line: &str| match parse(line).unwrap() {
+            Line::Draw(d) => c.store_drawing(d),
+            other => panic!("{line}: {other:?}"),
+        };
+        let ack = draw(&mut c, "circle 10 10 5 @a").unwrap();
+        assert_eq!(ack["draw"], "stored_not_rendered");
+        draw(&mut c, "highlight 0 0 10 10 @a").unwrap();
+        assert_eq!(c.drawings.len(), 1, "same @id replaces");
+        draw(&mut c, "point 1 2").unwrap();
+        assert_eq!(c.drawings.len(), 2);
+        draw(&mut c, "clear").unwrap();
+        assert!(c.drawings.is_empty());
     }
 }

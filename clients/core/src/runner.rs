@@ -2,7 +2,8 @@
 //!
 //! ```text
 //! freefall-windows --fake [--brain ws://127.0.0.1:8765/v1/session] [--text "..."]
-//!                  [--mode dry-run|background|drive] [--private NAME] [--seconds N]
+//!                  [--mode dry-run|background|guide|drive] [--allow-drive]
+//!                  [--private NAME] [--display N] [--seconds N]
 //! ```
 //!
 //! Dry-run is the default. `--fake` uses the fake backends (fixture frame,
@@ -33,9 +34,25 @@ pub struct Args {
     /// Accept the recipients the run names without being asked (real runs
     /// ask in the terminal before the first frame).
     pub yes: bool,
+    /// Explicit consent for drive mode (real mouse/keyboard). Set by
+    /// `--allow-drive` or `FREEFALL_ALLOW_DRIVE=1`. Without it drive is
+    /// refused, as before: the flag is the headless consent flow.
+    pub allow_drive: bool,
+    /// Full-screen capture display (1 = primary). Private mode picks the
+    /// display showing the bound app instead.
+    pub display: u32,
+}
+
+/// Drive consent from the flag or the environment (`1`, `true`, `yes`).
+pub fn drive_consented(flag: bool, env: Option<&str>) -> bool {
+    flag || matches!(env.map(str::trim), Some("1" | "true" | "yes"))
 }
 
 pub fn parse_args(args: &[String]) -> Result<Args, String> {
+    parse_args_with_env(args, std::env::var("FREEFALL_ALLOW_DRIVE").ok().as_deref())
+}
+
+fn parse_args_with_env(args: &[String], allow_drive_env: Option<&str>) -> Result<Args, String> {
     let mut a = Args {
         brain: DEFAULT_BRAIN_URL.into(),
         text: None,
@@ -44,6 +61,8 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
         fake: false,
         seconds: 30,
         yes: false,
+        allow_drive: false,
+        display: 1,
     };
     let mut it = args.iter();
     while let Some(flag) = it.next() {
@@ -56,20 +75,29 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
             "--seconds" => a.seconds = value()?.parse().map_err(|_| "seconds must be a number")?,
             "--fake" => a.fake = true,
             "--yes" => a.yes = true,
+            "--allow-drive" => a.allow_drive = true,
+            "--display" => {
+                a.display = value()?
+                    .parse()
+                    .ok()
+                    .filter(|n| (1..=16).contains(n))
+                    .ok_or("--display needs a display number from 1 to 16")?
+            }
             "--help" | "-h" => return Err(USAGE.into()),
             other => return Err(format!("unknown argument {other}\n{USAGE}")),
         }
     }
-    // TODO(drive): drive stays refused until (1) a consent flow exists and
-    // (2) the drive fixes from the #55 review have run on a real Windows
-    // desktop: held keys left out of the modifier guard and released on Esc
-    // twice, takeover, a cut-short SendInput and exit (plan::Held,
-    // Input::release_all, Client's Drop); takeover firing while a batch runs
-    // (Client::poll_user before every command); drive points and keys
-    // refused outside the target in Private mode (keys::require_on_target).
-    // All are built and tested with fakes; none has run on Windows yet.
-    if a.mode == Mode::Drive {
-        return Err("drive mode needs the app's consent flow, which this headless client does not have".into());
+    // Drive consent: the explicit flag (or env) is the headless consent
+    // flow. Default stays refused. The drive fixes from the #55 review
+    // (held keys released on Esc twice/takeover/cut-short SendInput/exit,
+    // takeover while a batch runs, Private-mode target checks) are built
+    // and tested with fakes; a real-desktop run is still owed.
+    a.allow_drive = drive_consented(a.allow_drive, allow_drive_env);
+    if a.mode == Mode::Drive && !a.allow_drive {
+        return Err(
+            "drive mode moves your real mouse and keyboard: pass --allow-drive              (or set FREEFALL_ALLOW_DRIVE=1) to consent"
+                .into(),
+        );
     }
     // Background acts only on a bound app, and only --private binds one: a full
     // screen session would answer every acting line with no_target_app (#1155).
@@ -82,7 +110,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
     Ok(a)
 }
 
-pub const USAGE: &str = "usage: --fake [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME] [--seconds N] [--yes]";
+pub const USAGE: &str = "usage: --fake [--brain URL] [--text TEXT] [--mode dry-run|background|guide|drive] [--allow-drive] [--private NAME] [--display N] [--seconds N] [--yes]";
 
 /// The fake app instance `--private` binds to in fake runs.
 pub const FAKE_TARGET: TargetBinding = TargetBinding {
@@ -215,6 +243,21 @@ pub fn run_with_output(
     cfg.owner_token = hooks.owner_token.clone().or_else(|| owner::from_env(&a.brain));
     let verified = cfg.owner_token.is_some();
     cfg.mode = a.mode;
+    cfg.drive_consent = a.allow_drive;
+    if a.mode == Mode::Drive {
+        output("drive mode: Freefall will use your real mouse and keyboard. Esc twice stops everything.".into());
+    }
+    if a.private.is_none() {
+        let displays = backends.capture.displays();
+        if !displays.is_empty() && !displays.iter().any(|d| d.id == a.display) {
+            return Err(format!(
+                "no display {} ({} display(s) found)",
+                a.display,
+                displays.len()
+            ));
+        }
+        cfg.scope = CaptureScope::FullScreen { display: a.display };
+    }
     if let Some(name) = &a.private {
         // Select once. Capture still checks the bound instance on every frame.
         let display = if cfg.platform.as_deref() == Some("windows") {
@@ -751,14 +794,27 @@ mod tests {
     }
 
     #[test]
-    fn dry_run_is_the_default_and_drive_is_refused() {
+    fn dry_run_is_the_default_and_drive_needs_explicit_consent() {
         let a = parse_args(&s(&["--fake", "--text", "hi"])).unwrap();
         assert_eq!(
             (a.mode, a.fake, a.brain.as_str()),
             (Mode::DryRun, true, DEFAULT_BRAIN_URL)
         );
         assert!(parse_args(&s(&["--text", "  "])).is_err());
-        assert!(parse_args(&s(&["--mode", "drive"])).is_err());
+        let refused = parse_args_with_env(&s(&["--mode", "drive"]), None).unwrap_err();
+        assert!(refused.contains("--allow-drive"), "{refused}");
+        let drive = parse_args_with_env(&s(&["--mode", "drive", "--allow-drive"]), None).unwrap();
+        assert!(parse_args_with_env(&s(&["--mode", "drive"]), Some("1")).unwrap().allow_drive);
+        assert_eq!((drive.mode, drive.allow_drive), (Mode::Drive, true));
+        assert!(drive_consented(false, Some("1")));
+        assert!(drive_consented(false, Some(" yes ")));
+        assert!(!drive_consented(false, Some("0")));
+        assert!(!drive_consented(false, None));
+        assert!(drive_consented(true, None));
+        assert_eq!(parse_args(&s(&["--display", "2"])).unwrap().display, 2);
+        assert_eq!(parse_args(&s(&[])).unwrap().display, 1);
+        assert!(parse_args(&s(&["--display", "0"])).is_err());
+        assert!(parse_args(&s(&["--display", "x"])).is_err());
         assert!(
             parse_args(&s(&["--mode", "background"]))
                 .unwrap_err()

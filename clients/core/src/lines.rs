@@ -8,6 +8,10 @@
 //! press #N            type #N "text"                         focus #N
 //! open "App or folder"
 //! inspect/say/done/note/task/point ...   (no input: acknowledged as noop)
+//! point X Y ["label"] | point #N ["label"]     (Guide: show, never act)
+//! circle X Y R ["label"] | circle #N           arrow X1 Y1 X2 Y2 ["label"]
+//! highlight X Y W H ["label"] | highlight #N   clear
+//! draw options: @id, keep, color=NAME|#RRGGBB[AA] (a bare colour name works)
 //! ```
 //!
 //! The brain strips bullets, backticks and `click(...)` brackets, then sends
@@ -15,11 +19,13 @@
 //! `type hello` arrive like that and must mean here what the brain checked.
 //! Element lines always arrive in the form above.
 //!
-//! TODO(draw): drawing on screen (box, circle, arrow, step, label, card, pen,
-//! marker, erase, clear, answer; `x-draw` in protocol/freefall-protocol.v1.json
-//! and docs/draw.md) is not implemented on Windows and Linux yet. These clients
-//! do not send the `draw` capability, so the brain sends them only `point` and
-//! the v1 ink lines; an overlay per display, the checks and `draw.event` come later.
+//! Draw lines (above) parse into [`DrawLine`] and are stored by the session,
+//! but there is no overlay renderer yet: the client does NOT send the `draw`
+//! capability, so the brain sends only `point` and the v1 ink lines, and the
+//! session acknowledges them as stored-not-rendered, never as shown. The
+//! remaining x-draw shapes (box/ellipse/line/stroke/step/label/card/text/
+//! pen/marker/erase/answer), an overlay per display, secure-field checks
+//! and `draw.event` come with the renderer.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Button {
@@ -86,11 +92,64 @@ pub enum Line {
     Open {
         target: String,
     },
-    /// say, done, note, task, inspect, point: nothing is posted.
+    /// say, done, note, task, inspect, point "text": nothing is posted.
     NoInput {
         verb: String,
     },
+    /// Guide drawing: never posts input. Parsed and stored; not rendered
+    /// yet (no `draw` capability is advertised).
+    Draw(DrawLine),
 }
+
+/// Where a drawing sits: frame pixels, or an accessibility element.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DrawTarget {
+    Point { x: i64, y: i64 },
+    Element { n: u32 },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum DrawShape {
+    Point {
+        target: DrawTarget,
+        label: Option<String>,
+    },
+    Circle {
+        target: DrawTarget,
+        /// Radius in frame pixels; None for the `#N` form (element frame).
+        r: Option<i64>,
+        label: Option<String>,
+    },
+    Arrow {
+        x1: i64,
+        y1: i64,
+        x2: i64,
+        y2: i64,
+        label: Option<String>,
+    },
+    Highlight {
+        target: DrawTarget,
+        /// Width/height in frame pixels; None for the `#N` form.
+        size: Option<(i64, i64)>,
+        label: Option<String>,
+    },
+    Clear,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DrawLine {
+    pub shape: DrawShape,
+    /// `@id`: a later line with the same id replaces this drawing.
+    pub id: Option<String>,
+    pub keep: bool,
+    pub color: Option<String>,
+}
+
+pub const MAX_DRAW_LABEL_CHARS: usize = 120;
+const DRAW_COLORS: [&str; 16] = [
+    "red", "orange", "yellow", "green", "mint", "teal", "cyan", "blue",
+    "indigo", "purple", "pink", "brown", "gray", "white", "black", "grey",
+];
 
 pub const MAX_TYPE_CHARS: usize = 2_000;
 pub const MAX_WAIT_MS: u64 = 10_000;
@@ -114,7 +173,7 @@ impl Line {
         }
     }
     pub fn posts_input(&self) -> bool {
-        !matches!(self, Line::NoInput { .. } | Line::Wait { .. })
+        !matches!(self, Line::NoInput { .. } | Line::Wait { .. } | Line::Draw(_))
     }
 }
 
@@ -258,6 +317,11 @@ pub fn parse(line: &str) -> Result<Line, String> {
     if verb == "focus" || (matches!(verb, "press" | "click" | "type") && rest.starts_with('#')) {
         return element(verb, right, rest);
     }
+    if matches!(verb, "circle" | "arrow" | "highlight" | "box" | "clear")
+        || (verb == "point" && !rest.starts_with(['"', '\'']))
+    {
+        return draw(verb, rest).map(Line::Draw);
+    }
     let quoted = rest.strip_prefix(':').unwrap_or(rest); // `type: "text"` is accepted too
     let mut toks = tokens(rest);
     Ok(match verb {
@@ -339,6 +403,197 @@ pub fn parse(line: &str) -> Result<Line, String> {
         "" => return Err("empty line".into()),
         other => return Err(format!("unknown verb {other}")),
     })
+}
+
+/// Split draw arguments on spaces/commas outside quotes.
+fn draw_tokens(rest: &str) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for c in rest.chars() {
+        match quote {
+            Some(q) => {
+                cur.push(c);
+                if escaped {
+                    escaped = false;
+                } else if c == '\\' {
+                    escaped = true;
+                } else if c == q {
+                    quote = None;
+                }
+            }
+            None if c == '"' || c == '\'' => {
+                quote = Some(c);
+                cur.push(c);
+            }
+            None if c.is_whitespace() || c == ',' => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            None => cur.push(c),
+        }
+    }
+    if quote.is_some() {
+        return Err("unterminated string".into());
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    Ok(out)
+}
+
+struct DrawTail {
+    label: Option<String>,
+    id: Option<String>,
+    keep: bool,
+    color: Option<String>,
+}
+
+/// The options after draw geometry: ["label"] [@id] [keep] [color=NAME].
+fn draw_tail(toks: &[String]) -> Result<DrawTail, String> {
+    let mut tail = DrawTail { label: None, id: None, keep: false, color: None };
+    for t in toks {
+        let low = t.to_ascii_lowercase();
+        if is_quoted(t) {
+            let label = unquote(t)?;
+            if label.chars().count() > MAX_DRAW_LABEL_CHARS
+                || label.chars().any(char::is_control)
+            {
+                return Err("draw label must be 1-120 printable chars".into());
+            }
+            if tail.label.replace(label).is_some() {
+                return Err("draw line takes one label".into());
+            }
+        } else if let Some(id) = t.strip_prefix('@') {
+            if id.is_empty()
+                || id.len() > 24
+                || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            {
+                return Err("bad draw @id".into());
+            }
+            tail.id = Some(id.to_string());
+        } else if low == "keep" {
+            tail.keep = true;
+        } else if let Some(c) = low.strip_prefix("color=") {
+            tail.color = Some(draw_color(c)?);
+        } else if DRAW_COLORS.contains(&low.as_str()) {
+            tail.color = Some(low);
+        } else {
+            return Err(format!("unknown draw option {t}"));
+        }
+    }
+    Ok(tail)
+}
+
+fn draw_color(c: &str) -> Result<String, String> {
+    if DRAW_COLORS.contains(&c) {
+        return Ok(c.to_string());
+    }
+    let hex = c.strip_prefix('#').unwrap_or("");
+    if (hex.len() == 6 || hex.len() == 8) && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Ok(format!("#{hex}"));
+    }
+    Err(format!("unknown draw color {c}"))
+}
+
+fn draw_coord(tok: Option<&String>) -> Result<i64, String> {
+    match int(tok.map(String::as_str))? {
+        v if v >= 0 => Ok(v),
+        _ => Err("draw coordinates are frame pixels, never negative".into()),
+    }
+}
+
+/// point/circle/arrow/highlight/box/clear, per protocol `x-draw` (v1 lines
+/// plus the element and label forms). Other x-draw shapes are not parsed
+/// yet; the brain only sends them to clients advertising `draw`.
+fn draw(verb: &str, rest: &str) -> Result<DrawLine, String> {
+    let toks = draw_tokens(rest)?;
+    let finish = |shape, tail: DrawTail| DrawLine {
+        shape,
+        id: tail.id,
+        keep: tail.keep,
+        color: tail.color,
+    };
+    if verb == "clear" {
+        if !toks.is_empty() {
+            return Err("clear takes no options".into());
+        }
+        return Ok(finish(DrawShape::Clear, draw_tail(&[])?));
+    }
+    // Element form: verb #N [label] [options] (arrow keeps coordinates).
+    if let Some(first) = toks.first().filter(|t| t.starts_with('#')) {
+        if verb == "arrow" {
+            return Err("arrow #N is not parsed yet; use coordinates".into());
+        }
+        let (n, tail) = element_id(first)?;
+        if !tail.is_empty() {
+            return Err("bad element id".into());
+        }
+        let tail = draw_tail(&toks[1..])?;
+        let target = DrawTarget::Element { n };
+        let shape = match verb {
+            "point" => DrawShape::Point { target, label: tail.label.clone() },
+            "circle" => DrawShape::Circle { target, r: None, label: tail.label.clone() },
+            _ => DrawShape::Highlight { target, size: None, label: tail.label.clone() },
+        };
+        return Ok(finish(shape, tail));
+    }
+    let nums = |k: usize| -> Result<Vec<i64>, String> {
+        (0..k).map(|i| draw_coord(toks.get(i))).collect()
+    };
+    let (shape, used) = match verb {
+        "point" => {
+            let v = nums(2)?;
+            (DrawShape::Point {
+                target: DrawTarget::Point { x: v[0], y: v[1] },
+                label: None,
+            }, 2)
+        }
+        "circle" => {
+            let v = nums(3)?;
+            if v[2] == 0 {
+                return Err("circle needs a radius above 0".into());
+            }
+            (DrawShape::Circle {
+                target: DrawTarget::Point { x: v[0], y: v[1] },
+                r: Some(v[2]),
+                label: None,
+            }, 3)
+        }
+        "arrow" => {
+            let v = nums(4)?;
+            (DrawShape::Arrow { x1: v[0], y1: v[1], x2: v[2], y2: v[3], label: None }, 4)
+        }
+        _ => {
+            // highlight / box
+            let v = nums(4)?;
+            if v[2] == 0 || v[3] == 0 {
+                return Err("highlight needs width and height above 0".into());
+            }
+            (DrawShape::Highlight {
+                target: DrawTarget::Point { x: v[0], y: v[1] },
+                size: Some((v[2], v[3])),
+                label: None,
+            }, 4)
+        }
+    };
+    let tail = draw_tail(toks.get(used..).unwrap_or(&[]))?;
+    let shape = match shape {
+        DrawShape::Point { target, .. } => DrawShape::Point { target, label: tail.label.clone() },
+        DrawShape::Circle { target, r, .. } => {
+            DrawShape::Circle { target, r, label: tail.label.clone() }
+        }
+        DrawShape::Arrow { x1, y1, x2, y2, .. } => {
+            DrawShape::Arrow { x1, y1, x2, y2, label: tail.label.clone() }
+        }
+        DrawShape::Highlight { target, size, .. } => {
+            DrawShape::Highlight { target, size, label: tail.label.clone() }
+        }
+        DrawShape::Clear => DrawShape::Clear,
+    };
+    Ok(finish(shape, tail))
 }
 
 /// `press #N`, `click #N`, `type #N "text"`, `focus #N`.
@@ -474,6 +729,75 @@ mod tests {
             }
         );
         assert!(open.posts_input(), "open acts, so the mode gate applies");
+    }
+
+    #[test]
+    fn parses_draw_lines() {
+        let draw = |line: &str| match parse(line).unwrap() {
+            Line::Draw(d) => d,
+            other => panic!("{line}: {other:?}"),
+        };
+        assert_eq!(
+            draw(r#"point 640 360 "Search""#).shape,
+            DrawShape::Point {
+                target: DrawTarget::Point { x: 640, y: 360 },
+                label: Some("Search".into())
+            }
+        );
+        assert_eq!(
+            draw("point #3").shape,
+            DrawShape::Point { target: DrawTarget::Element { n: 3 }, label: None }
+        );
+        assert_eq!(
+            draw("circle 100 100 40").shape,
+            DrawShape::Circle {
+                target: DrawTarget::Point { x: 100, y: 100 },
+                r: Some(40),
+                label: None
+            }
+        );
+        let arrow = draw(r#"arrow 1 2 3 4 "here" @a1 keep color=#ff0000"#);
+        assert_eq!(
+            arrow.shape,
+            DrawShape::Arrow { x1: 1, y1: 2, x2: 3, y2: 4, label: Some("here".into()) }
+        );
+        assert_eq!(
+            (arrow.id.as_deref(), arrow.keep, arrow.color.as_deref()),
+            (Some("a1"), true, Some("#ff0000"))
+        );
+        assert_eq!(
+            draw("highlight 10 20 300 40 red").shape,
+            DrawShape::Highlight {
+                target: DrawTarget::Point { x: 10, y: 20 },
+                size: Some((300, 40)),
+                label: None
+            }
+        );
+        assert_eq!(draw("box #2").shape, DrawShape::Highlight {
+            target: DrawTarget::Element { n: 2 },
+            size: None,
+            label: None
+        });
+        assert_eq!(draw("clear").shape, DrawShape::Clear);
+        assert!(!parse("circle 1 1 5").unwrap().posts_input(), "guide drawing never acts");
+        // point "text" is the pointer-lane instruction, still no-input.
+        assert_eq!(
+            parse(r#"point "the Search button""#).unwrap(),
+            Line::NoInput { verb: "point".into() }
+        );
+        for bad in [
+            "circle 1 2 0",
+            "circle -1 2 3",
+            "arrow 1 2 3",
+            "highlight 1 2 0 4",
+            "point 1",
+            "clear now",
+            "circle 1 2 3 sideways",
+            "circle 1 2 3 color=plaid",
+            "point #0",
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
