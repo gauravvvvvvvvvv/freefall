@@ -1,0 +1,314 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Freefall for Windows</title>
+<link rel="stylesheet" href="/src/style.css">
+</head>
+<body>
+<div id="app">
+  <header id="topbar">
+    <div class="brand"><span id="companion-mini" class="companion idle" aria-hidden="true"></span>
+      <div><strong>Freefall</strong><span id="agent-status" class="muted">agent offline</span></div>
+    </div>
+    <div class="top-actions">
+      <span id="scope-badge" class="badge">dry-run</span>
+      <button id="global-stop" class="danger" title="Stop everything (Esc twice on the laptop)">Stop</button>
+    </div>
+  </header>
+
+  <div id="offline-banner" class="banner hidden" role="status">
+    Agent not reachable. Tasks will be saved to history as offline.
+    Check the agent is running, or set its address in Settings.
+  </div>
+
+  <nav id="tabs" role="tablist">
+    <button role="tab" data-view="popover" class="active">Ask</button>
+    <button role="tab" data-view="remote">Remote</button>
+    <button role="tab" data-view="history">History</button>
+    <button role="tab" data-view="settings">Settings</button>
+    <button role="tab" data-view="doctor">Doctor</button>
+  </nav>
+
+  <!-- Popover / ask -->
+  <main>
+  <section id="view-popover" class="view active">
+    <label class="field-label" for="ask">What should Freefall do?</label>
+    <textarea id="ask" rows="3" placeholder="e.g. open Notepad and type hello, or: scroll down"></textarea>
+    <div class="row">
+      <button id="ptt" title="Hold to talk">Hold to talk</button>
+      <span id="ptt-hint" class="muted"></span>
+      <span class="spacer"></span>
+      <button id="send-task" class="primary">Send task</button>
+    </div>
+
+    <fieldset>
+      <legend>Mode</legend>
+      <div id="mode-picker" class="segmented" role="radiogroup" aria-label="Mode">
+        <button data-mode="dry-run" class="active">Dry-run</button>
+        <button data-mode="background">Background</button>
+        <button data-mode="drive">Drive</button>
+        <button data-mode="guide">Guide</button>
+      </div>
+      <p id="mode-help" class="muted"></p>
+      <label id="drive-consent-row" class="check hidden">
+        <input type="checkbox" id="drive-consent">
+        I allow Drive mode: Freefall uses my real mouse and keyboard.
+        Moving the mouse or typing takes over. Esc twice stops everything.
+      </label>
+    </fieldset>
+
+    <fieldset>
+      <legend>Scope</legend>
+      <div class="row">
+        <label class="check"><input type="radio" name="scope" value="whole" checked> Whole screen</label>
+        <label class="check"><input type="radio" name="scope" value="private"> One app (Private)</label>
+      </div>
+      <div id="private-row" class="hidden">
+        <label class="field-label" for="private-app">App executable name</label>
+        <input id="private-app" placeholder="e.g. notepad" autocomplete="off">
+        <p class="muted">Only that app's windows are captured and acted on. Background mode needs this.</p>
+      </div>
+    </fieldset>
+
+    <div id="task-log-wrap">
+      <div class="row"><strong>Activity</strong><span class="spacer"></span>
+      <button id="clear-log" class="ghost">Clear</button></div>
+      <pre id="task-log" aria-live="polite"></pre>
+    </div>
+
+    <fieldset>
+      <legend>Companion overlay</legend>
+      <div id="overlay-stage">
+        <div id="overlay-fake-window"><div class="fake-title">Target app</div>
+          <button class="fake-btn" type="button">Search</button>
+          <div class="fake-line"></div><div class="fake-line short"></div>
+        </div>
+        <svg id="overlay-ink" aria-hidden="true"></svg>
+        <div id="companion" class="companion idle"><span id="companion-label">Idle</span></div>
+      </div>
+      <div id="companion-states" class="row wrap"></div>
+      <div class="row wrap">
+        <span class="muted">Guide ink:</span>
+        <button data-ink="point">Point</button>
+        <button data-ink="circle">Circle</button>
+        <button data-ink="arrow">Arrow</button>
+        <button data-ink="highlight">Highlight</button>
+        <button data-ink="clear">Clear</button>
+      </div>
+      <p class="muted">Preview only here. In the shell this is a transparent,
+      click-through, always-on-top window; Guide never clicks or types.</p>
+    </fieldset>
+  </section>
+
+  <!-- Remote console -->
+  <section id="view-remote" class="view">
+    <h2>Remote console</h2>
+    <p class="muted">For Muse in a browser, or you on your phone. Nothing to
+    install on this side; the laptop agent does the work.</p>
+    <div class="grid2">
+      <div><label class="field-label" for="pairing-code">Pairing code</label>
+      <input id="pairing-code" placeholder="shown by the laptop agent" autocomplete="off"></div>
+      <div><label class="field-label" for="remote-agent-url">Agent address</label>
+      <input id="remote-agent-url" autocomplete="off"></div>
+    </div>
+    <div class="row">
+      <button id="remote-connect" class="primary">Connect</button>
+      <span id="remote-status" class="muted">not connected</span>
+      <span class="spacer"></span>
+      <label class="check"><input type="checkbox" id="planner-poll"> Planner inbox</label>
+    </div>
+
+    <figure id="screen-wrap">
+      <img id="live-screen" alt="Laptop screen frame from the agent">
+      <figcaption id="screen-caption" class="muted">No frame yet. Frames arrive with planner requests.</figcaption>
+    </figure>
+
+    <label class="field-label" for="remote-task">Task for the laptop</label>
+    <div class="row">
+      <select id="remote-mode">
+        <option>dry-run</option><option>background</option>
+        <option>guide</option><option>drive</option>
+      </select>
+      <input id="remote-task" placeholder="task text" class="grow">
+      <input id="remote-private" placeholder="private app (optional)" size="16">
+      <button id="remote-send" class="primary">Send</button>
+      <button id="remote-stop" class="danger">Stop</button>
+    </div>
+
+    <fieldset id="planner-box">
+      <legend>Planner request</legend>
+      <p id="planner-empty" class="muted">No request waiting. Turn on Planner
+      inbox; when the brain asks Muse to plan, the frame and task land here.</p>
+      <div id="planner-live" class="hidden">
+        <p><strong>Task:</strong> <span id="planner-text"></span></p>
+        <details><summary>Brain instructions</summary>
+        <pre id="planner-system"></pre></details>
+        <label class="field-label" for="planner-reply">Command lines, one per line</label>
+        <textarea id="planner-reply" rows="4" spellcheck="false"
+          placeholder="click 640 360&#10;type &quot;hello&quot;&#10;done &quot;typed hello&quot;"></textarea>
+        <div class="row wrap">
+          <button data-insert="click ">click</button>
+          <button data-insert="type &quot;&quot;">type</button>
+          <button data-insert="press ">press</button>
+          <button data-insert="scroll ">scroll</button>
+          <button data-insert="done &quot;&quot;">done</button>
+          <span class="spacer"></span>
+          <button id="planner-submit" class="primary">Send plan</button>
+        </div>
+        <p class="muted">Lines go through Freefall's safety gate on the laptop.
+        Risky steps still ask Gaurav first.</p>
+      </div>
+    </fieldset>
+  </section>
+
+  <!-- History -->
+  <section id="view-history" class="view">
+    <div class="row"><h2>History</h2><span class="spacer"></span>
+    <button id="history-clear" class="ghost">Clear history</button></div>
+    <p id="history-empty" class="muted">No tasks yet.</p>
+    <ul id="history-list"></ul>
+  </section>
+
+  <!-- Settings -->
+  <section id="view-settings" class="view">
+    <h2>Settings</h2>
+    <fieldset><legend>Model</legend>
+      <label class="field-label" for="set-provider">Planner</label>
+      <select id="set-provider">
+        <option value="muse">Muse planner (no key)</option>
+        <option value="demo">Demo (scripted, offline)</option>
+        <option value="chatgpt">ChatGPT plan (browser login, Codex)</option>
+        <option value="openai">OpenAI (API key)</option>
+        <option value="anthropic">Anthropic (API key)</option>
+        <option value="gemini">Google Gemini (API key)</option>
+        <option value="deepseek">DeepSeek (API key)</option>
+        <option value="openrouter">OpenRouter (API key)</option>
+        <option value="custom">Custom OpenAI-compatible (base URL + key)</option>
+        <option value="local">Local: Ollama / LM Studio / vLLM</option>
+      </select>
+      <div id="login-row" class="row wrap hidden">
+        <button id="login-chatgpt">Sign in with ChatGPT</button>
+        <span class="muted">Opens the official Codex browser login in the
+        shell. No key to paste; uses your ChatGPT plan.</span>
+      </div>
+      <label class="field-label" for="set-api-key">API key</label>
+      <input id="set-api-key" type="password" autocomplete="off"
+        placeholder="stored in Windows Credential Manager, never here">
+      <p class="muted" id="key-note">The key is never saved to this browser
+      and is sent only to the provider you picked, to fetch its model list
+      and plan tasks. In the shell it lives in Credential Manager and is
+      handed only to the brain process.</p>
+      <label class="field-label" for="set-base-url">Base URL (custom / local)</label>
+      <input id="set-base-url" autocomplete="off"
+        placeholder="http://127.0.0.1:11434/v1">
+      <div class="row">
+        <button id="fetch-models">Fetch models</button>
+        <input id="model-search" placeholder="search models" class="grow">
+        <span id="fetch-status" class="muted"></span>
+      </div>
+      <ul id="model-list"></ul>
+      <label class="field-label" for="set-model">Model id</label>
+      <input id="set-model" autocomplete="off">
+      <label class="field-label" for="set-decider">Safety / decision model</label>
+      <select id="set-decider">
+        <option value="local">Local offline checker</option>
+        <option value="hosted">Hosted decision model</option>
+      </select>
+    </fieldset>
+
+    <fieldset><legend>Voice</legend>
+      <label class="field-label" for="set-ptt">Push-to-talk shortcut</label>
+      <div class="row"><input id="set-ptt" readonly class="grow">
+      <button id="record-ptt">Record</button></div>
+      <label class="check"><input type="checkbox" id="set-spoken"> Speak replies</label>
+      <label class="field-label" for="set-stt">Speech to text</label>
+      <select id="set-stt">
+        <option value="local">On this computer (Whisper / Parakeet)</option>
+        <option value="cloud">Cloud speech model</option>
+        <option value="browser">Browser speech (prototype)</option>
+      </select>
+      <label class="field-label" for="set-stt-lang">Spoken language</label>
+      <input id="set-stt-lang" placeholder="auto, en, fr, hi..." autocomplete="off">
+    </fieldset>
+
+    <fieldset><legend>Safety</legend>
+      <p class="muted">Ask before:</p>
+      <label class="check"><input type="checkbox" id="confirm-send"> Sending a message or email</label>
+      <label class="check"><input type="checkbox" id="confirm-delete"> Deleting</label>
+      <label class="check"><input type="checkbox" id="confirm-pay"> Purchases and payments</label>
+      <label class="check"><input type="checkbox" id="confirm-credentials"> Entering credentials</label>
+      <label class="check"><input type="checkbox" id="confirm-quit" checked disabled>
+        Quitting an app or closing a window/tab (always asks)</label>
+      <label class="check"><input type="checkbox" id="set-drive-allowed">
+        Allow Drive mode in the mode picker</label>
+      <label class="field-label" for="set-pointer">Pointer tolerance</label>
+      <select id="set-pointer"><option value="normal">Normal</option>
+      <option value="assistive">Assistive (drift is not takeover)</option></select>
+      <div class="row"><button id="preview-confirm">Preview confirmation pill</button></div>
+    </fieldset>
+
+    <fieldset><legend>Privacy</legend>
+      <label class="check"><input type="radio" name="set-scope" value="whole"> Whole screen</label>
+      <label class="check"><input type="radio" name="set-scope" value="private"> Private: one app only</label>
+      <label class="field-label" for="set-exclude">Never capture these apps (one per line)</label>
+      <textarea id="set-exclude" rows="2"></textarea>
+      <label class="check"><input type="checkbox" id="set-app-notes"> Per-app notes</label>
+      <p class="muted">Password field values are never read or sent. No telemetry.</p>
+    </fieldset>
+
+    <fieldset><legend>Shortcuts and shell</legend>
+      <label class="field-label" for="set-stop-shortcut">Stop shortcut</label>
+      <input id="set-stop-shortcut" readonly value="Esc twice">
+      <label class="field-label" for="set-agent-url">Laptop agent address</label>
+      <input id="set-agent-url" autocomplete="off">
+      <label class="check"><input type="checkbox" id="set-autostart"> Start at login</label>
+      <label class="check"><input type="checkbox" id="set-autoupdate"> Automatic updates</label>
+      <div class="row"><button id="rerun-onboarding">Run onboarding again</button>
+      <span class="spacer"></span><span id="settings-saved" class="muted"></span></div>
+    </fieldset>
+  </section>
+
+  <!-- Doctor -->
+  <section id="view-doctor" class="view">
+    <div class="row"><h2>Doctor</h2><span class="spacer"></span>
+    <button id="doctor-run" class="primary">Run checks</button></div>
+    <p id="doctor-summary" class="muted">Not run yet.</p>
+    <ul id="doctor-list"></ul>
+    <h3>What leaves this computer</h3>
+    <p id="egress-note" class="muted"></p>
+  </section>
+  </main>
+
+  <footer class="muted">Esc twice stops everything. Dry-run is the default.
+  Guide never acts.</footer>
+</div>
+
+<!-- Confirmation pill -->
+<div id="confirm-pill" class="hidden" role="alertdialog" aria-labelledby="confirm-text">
+  <span id="confirm-text">Confirm?</span>
+  <span id="confirm-count" class="badge"></span>
+  <button id="confirm-cancel">Cancel</button>
+  <button id="confirm-now" class="primary">Now</button>
+</div>
+
+<!-- Onboarding -->
+<div id="onboarding" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="ob-title">
+  <div class="modal-card">
+    <div class="row"><h2 id="ob-title">Welcome to Freefall</h2><span class="spacer"></span>
+    <span id="ob-step" class="muted"></span></div>
+    <div id="ob-body"></div>
+    <div class="row">
+      <button id="ob-back" class="ghost">Back</button>
+      <span class="spacer"></span>
+      <button id="ob-skip" class="ghost">Skip for now</button>
+      <button id="ob-next" class="primary">Continue</button>
+    </div>
+  </div>
+</div>
+
+<div id="toast" class="hidden" role="status"></div>
+<script type="module" src="/src/main.js"></script>
+</body>
+</html>

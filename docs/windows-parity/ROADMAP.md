@@ -166,6 +166,26 @@ laptop stays off unless he explicitly asks; control goes through Freefall.
 - Exit criteria: a stranger can install it, pair a browser, and it feels
   like the macOS app — plus the browser access macOS does not have.
 
+## Models: any key, any login, or Muse (set 17 December 2026)
+
+Nothing is tied to OpenRouter or any single vendor. The planner can be:
+
+- **Muse herself, no key** — brain points at the local planner agent;
+  frames go to Muse, command lines come back through the safety gate.
+- **Any API key** — OpenAI, Anthropic, Gemini, DeepSeek, OpenRouter as
+  one option among many, or a custom OpenAI-compatible endpoint. The app
+  fetches that provider's model list with the key, filters to vision
+  models, and lets the user pick. Keys live in Windows Credential
+  Manager and go only to that provider.
+- **Browser login** — official flows only (ChatGPT plan via Codex login
+  as upstream does, provider OAuth where offered). No cookie scraping.
+- **Local models** — Ollama, LM Studio, vLLM, fetched from the local
+  server's model list.
+- **Demo** — scripted, offline, dry-run, for first-run proof.
+
+Default first run needs no key: Muse planner or Demo. A provider is
+only ever chosen by the user, never assumed.
+
 ## Rules we keep from upstream
 - Dry-run default. Guide never acts. Esc twice stops everything.
 - Password values never read, never sent, never drawn over.
