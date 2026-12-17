@@ -1,0 +1,30 @@
+<!doctype html>
+<meta charset="utf-8"><title>Freefall console</title>
+<style>body{font-family:system-ui;margin:16px;background:#111;color:#eee}
+img{max-width:100%;border:1px solid #444}input,select,button{font-size:16px;padding:8px}
+#log{white-space:pre-wrap;font-family:monospace;font-size:13px}</style>
+<h2>Freefall console</h2>
+<p><input id="code" placeholder="pairing code" size="14">
+<button id="join">Connect</button> <span id="status">offline</span></p>
+<img id="screen" alt="laptop screen">
+<p><select id="mode"><option>dry-run</option><option>background</option>
+<option>guide</option><option>drive</option></select>
+<input id="task" placeholder="task for the laptop" size="42">
+<button id="send">Send task</button> <button id="stop">Stop</button></p>
+<div id="log"></div>
+<script>
+let ws; const $=id=>document.getElementById(id);
+const log=m=>{$("log").textContent+=m+"\n"};
+$("join").onclick=()=>{
+  const url=new URLSearchParams(location.search).get("relay")||"ws://127.0.0.1:8790";
+  ws=new WebSocket(url);
+  ws.onopen=()=>ws.send(JSON.stringify({code:$("code").value,role:"console"}));
+  ws.onmessage=e=>{const m=JSON.parse(e.data);
+    if(m.type==="screen"){$("screen").src="data:image/jpeg;base64,"+m.jpeg_b64;}
+    else if(m.type==="joined"){$("status").textContent=m.agent_online?"agent online":"waiting for agent";}
+    else log(JSON.stringify(m));};
+  ws.onclose=()=>$("status").textContent="offline";
+};
+$("send").onclick=()=>ws.send(JSON.stringify({type:"task",mode:$("mode").value,text:$("task").value}));
+$("stop").onclick=()=>ws.send(JSON.stringify({type:"stop"}));
+</script>
