@@ -22,7 +22,14 @@ async def main():
         print("agent joined", await ws.recv(), flush=True)
         async for raw in ws:
             m = json.loads(raw)
-            if m.get("type") == "task":
+            if m.get("type") == "pairing_request":
+                # Stub auto-approves exactly what was requested.
+                await ws.send(json.dumps({
+                    "type": "pairing_decision",
+                    "request_id": m["request_id"], "approve": True,
+                    "scopes": m.get("requested_scopes") or [],
+                    "ttl_seconds": 1800}))
+            elif m.get("type") == "task":
                 await ws.send(json.dumps({"type": "screen",
                     "jpeg_b64": fake_frame(m.get("text", ""))}))
                 await ws.send(json.dumps({"type": "result", "ok": True,

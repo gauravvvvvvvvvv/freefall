@@ -10,8 +10,12 @@ async def main():
         agent = subprocess.Popen([py, "agent_stub.py", "ws://127.0.0.1:8791", "testcode123"])
         time.sleep(1)
         async with connect("ws://127.0.0.1:8791") as ws:
-            await ws.send(json.dumps({"code": "testcode123", "role": "console"}))
-            print("join:", await ws.recv())
+            await ws.send(json.dumps({
+                "code": "testcode123", "role": "console",
+                "label": "test-loop",
+                "requested_scopes": ["observe", "dry-run", "guide", "planner"]}))
+            print("pending:", await ws.recv())
+            print("paired:", await ws.recv())
             await ws.send(json.dumps({"type": "task", "mode": "dry-run",
                                       "text": "open notepad and type hello"}))
             for _ in range(2):
