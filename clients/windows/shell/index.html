@@ -24,16 +24,89 @@
   </div>
 
   <nav id="tabs" role="tablist">
-    <button role="tab" data-view="popover" class="active">Ask</button>
+    <button role="tab" data-view="live" class="active">Live</button>
+    <button role="tab" data-view="popover">Task mode</button>
     <button role="tab" data-view="remote">Remote</button>
     <button role="tab" data-view="history">History</button>
     <button role="tab" data-view="settings">Settings</button>
     <button role="tab" data-view="doctor">Doctor</button>
   </nav>
 
-  <!-- Popover / ask -->
   <main>
-  <section id="view-popover" class="view active">
+  <!-- Live: the primary surface. Always-on voice + screen session that
+       acts mid-sentence; talk over it to barge in. -->
+  <section id="view-live" class="view active">
+    <div id="live-hero">
+      <div id="live-companion" class="companion idle" aria-hidden="true"></div>
+      <div>
+        <h2>Live</h2>
+        <p id="live-state-label" class="muted">Off. Start Live and just talk;
+        Freefall hears you, sees the screen and acts while you speak.</p>
+        <div id="live-indicators" class="row wrap" aria-live="polite">
+          <span class="live-chip" data-live-chip="listening">Listening</span>
+          <span class="live-chip" data-live-chip="thinking">Thinking</span>
+          <span class="live-chip" data-live-chip="acting">Acting</span>
+          <span class="live-chip" data-live-chip="speaking">Speaking</span>
+        </div>
+      </div>
+      <div id="live-session-meta" class="muted">
+        <span id="live-timer">00:00</span> ·
+        <span id="live-cost">~$0.000 this session</span>
+      </div>
+    </div>
+
+    <div class="row wrap">
+      <button id="live-toggle" class="primary big">Start Live</button>
+      <button id="live-interrupt" disabled title="Cut the agent off mid-sentence, or just talk over it">Interrupt</button>
+      <button id="live-stop" class="danger" disabled>Stop</button>
+      <label class="check"><input type="checkbox" id="live-speak" checked>
+        Agent voice on</label>
+      <span class="muted">Talk over it any time: barge-in cancels its
+      sentence and the action it was about to take.</span>
+    </div>
+    <p id="live-disclosure" class="muted"></p>
+
+    <fieldset>
+      <legend>Live model</legend>
+      <div class="grid2">
+        <div><label class="field-label" for="live-provider">Provider</label>
+        <select id="live-provider">
+          <option value="gemini-live">Gemini Live (API key)</option>
+          <option value="openai-realtime">OpenAI Realtime (API key)</option>
+          <option value="qwen">Qwen Omni realtime (API key)</option>
+          <option value="muse">Muse delegate (no realtime key)</option>
+        </select></div>
+        <div><label class="field-label" for="live-model">Model</label>
+        <input id="live-model" autocomplete="off"></div>
+      </div>
+      <label class="field-label" for="live-api-key">API key</label>
+      <input id="live-api-key" type="password" autocomplete="off"
+        placeholder="Credential Manager in the shell, never saved here">
+      <div class="row wrap">
+        <button id="live-fetch-models">Fetch models</button>
+        <select id="live-model-list" class="grow" aria-label="Fetched live models"></select>
+        <span id="live-fetch-status" class="muted"></span>
+      </div>
+      <p id="live-cost-note" class="muted"></p>
+      <p class="muted">Muse is not a realtime voice backend: with Muse
+      picked, a Live model still needs a key, and long jobs delegate to
+      Muse as planner through the brain's task tool while the conversation
+      continues. No key at all means Task mode with Muse planning.</p>
+    </fieldset>
+
+    <div class="row"><strong>Conversation</strong><span class="spacer"></span>
+    <button id="live-clear-feed" class="ghost">Clear</button></div>
+    <ul id="live-feed" aria-live="polite"></ul>
+    <p class="muted">Acts through act / find / check / say / draw / task
+    tools, every line through the safety gate. Screen frames stream at
+    about 1 fps, faster while you talk or it acts. Esc twice stops
+    everything; saying "stop" stops the current job.</p>
+  </section>
+
+  <!-- Task mode (secondary): typed / push-to-talk batch tasks -->
+  <section id="view-popover" class="view">
+    <p class="muted">Secondary surface: one typed or push-to-talk task at a
+    time. Live is the main way to use Freefall.</p>
     <label class="field-label" for="ask">What should Freefall do?</label>
     <textarea id="ask" rows="3" placeholder="e.g. open Notepad and type hello, or: scroll down"></textarea>
     <div class="row">
@@ -219,7 +292,11 @@
     </fieldset>
 
     <fieldset><legend>Voice</legend>
-      <label class="field-label" for="set-ptt">Push-to-talk shortcut</label>
+      <p class="muted">Live is the primary voice surface (Live tab).
+      Push-to-talk below is the secondary, one-task-at-a-time path.</p>
+      <label class="check"><input type="checkbox" id="set-live-speak">
+        Agent voice on in Live sessions</label>
+      <label class="field-label" for="set-ptt">Push-to-talk shortcut (Task mode)</label>
       <div class="row"><input id="set-ptt" readonly class="grow">
       <button id="record-ptt">Record</button></div>
       <label class="check"><input type="checkbox" id="set-spoken"> Speak replies</label>
@@ -281,8 +358,8 @@
   </section>
   </main>
 
-  <footer class="muted">Esc twice stops everything. Dry-run is the default.
-  Guide never acts.</footer>
+  <footer class="muted">Live is the main surface: talk, it acts, talk over
+  it to interrupt. Esc twice stops everything. Guide never acts.</footer>
 </div>
 
 <!-- Confirmation pill -->

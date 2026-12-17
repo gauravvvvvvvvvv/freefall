@@ -1,5 +1,8 @@
-// Freefall Windows shell frontend. One UI for the Tauri popover and the
-// browser remote console. Wired to muse_agent.py where endpoints exist:
+// Freefall Windows shell frontend, Live-first: the primary surface is an
+// always-on realtime voice+screen session (talk, it acts mid-sentence,
+// barge in to interrupt), like the macOS app. Task mode (typed /
+// push-to-talk batch tasks) is the secondary tab. One UI for the Tauri
+// popover and the browser remote console. Wired to muse_agent.py where endpoints exist:
 //   GET  /muse/status  POST /muse/task  POST /muse/stop
 //   GET  /muse/next    POST /muse/reply
 // Everything else (pairing validation, confirmations, settings sync,
@@ -16,6 +19,7 @@ const DEFAULTS = {
   driveConsent: false, driveAllowed: false,
   provider: "muse", model: "", baseUrl: "http://127.0.0.1:11434/v1",
   decider: "local", ptt: "Ctrl+Space", spoken: false,
+  liveProvider: "gemini-live", liveModel: "gemini-live-1", liveSpeak: true,
   stt: "local", sttLang: "", pointer: "normal",
   confirm: { send: true, delete: true, pay: true, credentials: true },
   excludeApps: "", appNotes: true, autostart: false, autoupdate: true,
@@ -89,12 +93,12 @@ async function refreshStatus() {
 }
 
 // ---- companion -------------------------------------------------------
-const COMPANION_STATES = ["idle", "listening", "thinking", "working",
-  "paused", "error", "done"];
+const COMPANION_STATES = ["idle", "listening", "thinking", "acting",
+  "speaking", "working", "paused", "error", "done"];
 function setCompanion(state) {
-  for (const id of ["companion", "companion-mini"]) {
+  for (const id of ["companion", "companion-mini", "live-companion"]) {
     const el = $(id);
-    el.className = "companion " + state;
+    if (el) el.className = "companion " + state;
   }
   $("companion-label").textContent =
     state[0].toUpperCase() + state.slice(1);
@@ -225,6 +229,7 @@ function pollTaskLog() {
   }, 1500);
 }
 async function stopAll() {
+  if (live.on) liveEnd("global stop");
   setCompanion("paused");
   try { await api("/muse/stop", {}); logLine("stop sent"); toast("Stopped"); }
   catch { logLine("stop failed: agent offline. Esc twice on the laptop stops it."); }
@@ -407,7 +412,7 @@ function bindSettings() {
     });
   }
   const checks = [
-    ["set-spoken", "spoken"], ["set-drive-allowed", "driveAllowed"],
+    ["set-live-speak", "liveSpeak"], ["set-spoken", "spoken"], ["set-drive-allowed", "driveAllowed"],
     ["set-app-notes", "appNotes"], ["set-autostart", "autostart"],
     ["set-autoupdate", "autoupdate"],
   ];
@@ -526,7 +531,7 @@ async function runDoctor() {
   const mic = await navigator.permissions?.query({ name: "microphone" })
     .then((r) => r.state).catch(() => "unknown");
   rows.push([mic === "granted", "Microphone permission: " + mic,
-    mic === "granted" ? "" : "needed for push-to-talk; shell uses WASAPI"]);
+    mic === "granted" ? "" : "needed for Live; shell uses WASAPI"]);
   rows.push([!!(window.SpeechRecognition || window.webkitSpeechRecognition),
     "Browser speech recognition (prototype PTT)",
     "shell uses local Whisper/Parakeet or cloud STT"]);
@@ -571,6 +576,231 @@ function bindPTT() {
   btn.addEventListener("pointerdown", start);
   btn.addEventListener("pointerup", stop);
   btn.addEventListener("pointerleave", stop);
+}
+
+
+// ---- Live session (primary surface) -----------------------------------
+// Brain protocol: client sends live.start {provider, speak} / live.stop,
+// mic PCM16 24 kHz on channel 2, voice out PCM16 24 kHz on channel 3;
+// brain emits live.state / live.transcript / live.activity. The shell
+// bridge feeds those events to handleLiveEvent(); muse_agent.py has no
+// live endpoint yet, so start/stop/interrupt below try the agent and
+// report the stub plainly instead of faking a session.
+const LIVE_PROVIDERS = {
+  "gemini-live": { label: "Gemini Live", vendor: "gemini", key: true,
+    defaultModel: "gemini-live-1",
+    url: (k) => "https://generativelanguage.googleapis.com/v1beta/models?pageSize=200&key=" + encodeURIComponent(k),
+    headers: () => ({}), filter: (id) => /live|duplex/.test(id) },
+  "openai-realtime": { label: "OpenAI Realtime", vendor: "openai", key: true,
+    defaultModel: "gpt-realtime-2.1",
+    url: () => "https://api.openai.com/v1/models",
+    headers: (k) => ({ Authorization: "Bearer " + k }),
+    filter: (id) => /realtime/.test(id) },
+  qwen: { label: "Qwen Omni realtime", vendor: "qwen", key: true,
+    defaultModel: "qwen3.8-omni-flash-realtime",
+    url: () => "https://dashscope-intl.aliyuncs.com/compatible-mode/v1/models",
+    headers: (k) => ({ Authorization: "Bearer " + k }),
+    filter: (id) => /omni|realtime/.test(id) },
+  muse: { label: "Muse delegate", vendor: "muse", key: false,
+    defaultModel: "",
+    note: "Muse plans delegated jobs; realtime voice still needs a Live model key." },
+};
+// Copied from brain live/base.py PRICES ($ per 1M tokens) + PER_MINUTE.
+const LIVE_PRICES = {
+  "gemini-live-1": { in_audio: 3.00, out_audio: 12.00 },
+  "gemini-4-live": { in_audio: 3.00, out_audio: 12.00 },
+  "gemini-live-duplex-1": { perMinute: 0.105 },
+  "gpt-realtime-2.1": { in_audio: 32.00, out_audio: 64.00 },
+  "gpt-realtime-2.1-mini": { in_audio: 10.00, out_audio: 20.00 },
+  "qwen3.8-omni-flash-realtime": { in_audio: 0.93, out_audio: 1.87 },
+};
+// Estimate only: ~25 audio tokens/s in, agent speaking half the minute.
+// Frames and tool calls add to it; the brain's usage summary is exact.
+function liveCostPerMinute(model) {
+  const p = LIVE_PRICES[model];
+  if (!p) return null;
+  if (p.perMinute) return p.perMinute;
+  return (1500 * p.in_audio + 750 * p.out_audio) / 1e6;
+}
+let live = { on: false, state: "off", startedAt: 0, timer: null };
+const LIVE_STATE_LABEL = {
+  off: "Off. Start Live and just talk; Freefall hears you, sees the screen and acts while you speak.",
+  connecting: "Connecting to the Live model...",
+  listening: "Listening. Talk naturally; it acts as you speak.",
+  thinking: "Thinking...",
+  acting: "Acting on screen. Talk over it to stop that.",
+  speaking: "Speaking. Talk over it to barge in.",
+  paused: "Paused. Say something to resume, or Stop.",
+  error: "Live hit an error. Task mode still works.",
+};
+function setLiveState(state) {
+  live.state = state;
+  $("live-state-label").textContent = LIVE_STATE_LABEL[state] || state;
+  document.querySelectorAll("[data-live-chip]").forEach((c) =>
+    c.classList.toggle("active", c.dataset.liveChip === state));
+  setCompanion(state === "off" ? "idle" : state);
+  $("live-toggle").textContent = live.on ? "End Live" : "Start Live";
+  $("live-toggle").classList.toggle("danger", live.on);
+  $("live-interrupt").disabled = !live.on;
+  $("live-stop").disabled = !live.on;
+  renderLiveDisclosure();
+}
+function liveFeed(role, text) {
+  const li = document.createElement("li");
+  li.className = "live-feed-" + role;
+  const who = document.createElement("strong");
+  who.textContent = { user: "You", agent: "Freefall", tool: "Action",
+    system: "Live" }[role] || role;
+  const body = document.createElement("span");
+  body.textContent = " " + text;
+  li.append(who, body);
+  const feed = $("live-feed");
+  feed.appendChild(li);
+  feed.scrollTop = feed.scrollHeight;
+  while (feed.children.length > 200) feed.firstChild.remove();
+}
+function renderLiveDisclosure() {
+  const p = LIVE_PROVIDERS[settings.liveProvider];
+  const model = settings.liveModel || p.defaultModel;
+  const cpm = liveCostPerMinute(model);
+  $("live-cost-note").textContent = settings.liveProvider === "muse"
+    ? p.note
+    : `Estimated ~$${cpm ? cpm.toFixed(3) : "?"}/min for ${model} ` +
+      "(brain PRICES, audio estimate; frames/tools extra, exact cost " +
+      "from session usage).";
+  $("live-disclosure").textContent = live.on
+    ? `Live is on: microphone and screen frames (~1 fps) stream to ` +
+      `${p.label} (${model}). Persistent indicator stays while on.`
+    : `Starting Live streams your microphone and screen frames (~1 fps) ` +
+      `to ${p.label} (${model || "pick a model"}). Nothing streams ` +
+      "before you start it, and it never restarts itself.";
+}
+function liveTick() {
+  const secs = Math.floor((Date.now() - live.startedAt) / 1000);
+  $("live-timer").textContent =
+    String(Math.floor(secs / 60)).padStart(2, "0") + ":" +
+    String(secs % 60).padStart(2, "0");
+  const cpm = liveCostPerMinute(settings.liveModel) || 0;
+  $("live-cost").textContent =
+    `~$${(cpm * secs / 60).toFixed(3)} this session`;
+}
+async function liveStart() {
+  const p = LIVE_PROVIDERS[settings.liveProvider];
+  if (settings.liveProvider === "muse") {
+    toast("Muse delegates from a Live model; pick one, or use Task mode");
+    liveFeed("system", "Muse has no realtime voice backend. Pick a Live " +
+      "model for the conversation; long jobs delegate to Muse as planner.");
+    return;
+  }
+  live.on = true; live.startedAt = Date.now();
+  setLiveState("connecting");
+  liveFeed("system", `starting ${p.label} (${settings.liveModel}), ` +
+    `voice ${settings.liveSpeak ? "on" : "off"}`);
+  clearInterval(live.timer); live.timer = setInterval(liveTick, 1000);
+  liveTick();
+  try {
+    await api("/muse/live", { action: "start",
+      provider: `${settings.liveProvider}:${settings.liveModel}`,
+      speak: settings.liveSpeak });
+    setLiveState("listening");
+  } catch (e) {
+    // No live endpoint on the agent yet: say so, keep the surface honest.
+    liveFeed("system", "agent has no live endpoint yet (" +
+      (e.body?.error || e.message) + "). Shell wiring: WASAPI mic PCM to " +
+      "brain live.start; see voice/DESIGN.md Live-first section.");
+    setLiveState("error");
+  }
+}
+async function liveEnd(reason) {
+  if (!live.on) return;
+  live.on = false;
+  clearInterval(live.timer);
+  try { await api("/muse/live", { action: "stop" }); } catch { /* stub */ }
+  liveFeed("system", "Live ended" + (reason ? ": " + reason : ""));
+  setLiveState("off");
+}
+async function liveInterrupt() {
+  // Barge-in normally happens by talking; this is the button twin.
+  liveFeed("system", "interrupted");
+  if (live.state === "speaking" || live.state === "acting")
+    setLiveState("listening");
+  try { await api("/muse/live", { action: "interrupt" }); } catch { /* stub */ }
+}
+// Shell bridge entry point for brain live.* events.
+function handleLiveEvent(ev) {
+  if (ev.type === "live.state") {
+    live.on = !!ev.data?.on;
+    if (ev.data?.error) { liveFeed("system", ev.data.error); setLiveState("error"); }
+    else setLiveState(live.on ? "listening" : "off");
+  } else if (ev.type === "live.transcript") {
+    liveFeed(ev.data.role, ev.data.text);
+    if (ev.data.role === "agent" && !ev.data.final) setLiveState("speaking");
+  } else if (ev.type === "live.activity") {
+    if (ev.data.interrupted) { liveFeed("system", "barge-in: agent cut off"); setLiveState("listening"); }
+    else if (ev.data.who === "user" && ev.data.active) setLiveState("listening");
+    else if (ev.data.who === "agent") setLiveState(ev.data.active ? "speaking" : "listening");
+  } else if (ev.type === "live.tool") {
+    liveFeed("tool", `${ev.data.name} ${JSON.stringify(ev.data.args || {})}`);
+    setLiveState("acting");
+  }
+}
+window.__freefallLive = { handleLiveEvent, setLiveState, liveFeed };
+async function fetchLiveModels() {
+  const p = LIVE_PROVIDERS[settings.liveProvider];
+  const status = $("live-fetch-status");
+  if (!p.url) { status.textContent = p.note; return; }
+  const key = $("live-api-key").value.trim();
+  if (p.key && !key) { status.textContent = "paste an API key first (not saved here)"; return; }
+  status.textContent = "fetching from " + p.label + "...";
+  try {
+    const res = await fetch(p.url(key), { headers: p.headers(key) });
+    if (!res.ok) throw new Error(p.label + " returned " + res.status);
+    const body = await res.json();
+    const ids = (body.data || body.models || [])
+      .map((m) => (m.id || m.name || "").replace(/^models\//, ""))
+      .filter((id) => id && p.filter(id)).sort();
+    const sel = $("live-model-list"); sel.innerHTML = "";
+    for (const id of ids) {
+      const o = document.createElement("option");
+      o.value = o.textContent = id; sel.appendChild(o);
+    }
+    status.textContent = ids.length + " live models from " + p.label;
+    if (ids.length) { settings.liveModel = ids[0]; $("live-model").value = ids[0]; saveSettings(); renderLiveDisclosure(); }
+  } catch (e) {
+    status.textContent = "fetch failed: " + e.message +
+      " (browser CORS can block this; the shell fetches via the brain)";
+  }
+}
+function bindLive() {
+  $("live-provider").value = settings.liveProvider;
+  $("live-model").value = settings.liveModel;
+  $("live-speak").checked = !!settings.liveSpeak;
+  $("live-provider").onchange = (e) => {
+    settings.liveProvider = e.target.value;
+    const p = LIVE_PROVIDERS[settings.liveProvider];
+    if (p.defaultModel) { settings.liveModel = p.defaultModel; $("live-model").value = p.defaultModel; }
+    $("live-api-key").disabled = !p.key;
+    saveSettings(); renderLiveDisclosure();
+  };
+  $("live-model").onchange = (e) => {
+    settings.liveModel = e.target.value.trim(); saveSettings(); renderLiveDisclosure();
+  };
+  $("live-model-list").onchange = (e) => {
+    settings.liveModel = e.target.value; $("live-model").value = e.target.value;
+    saveSettings(); renderLiveDisclosure();
+  };
+  $("live-speak").onchange = (e) => {
+    settings.liveSpeak = e.target.checked;
+    const s = $("set-live-speak"); if (s) s.checked = settings.liveSpeak;
+    saveSettings();
+  };
+  $("live-fetch-models").onclick = fetchLiveModels;
+  $("live-toggle").onclick = () => live.on ? liveEnd() : liveStart();
+  $("live-stop").onclick = () => liveEnd("stopped");
+  $("live-interrupt").onclick = liveInterrupt;
+  $("live-clear-feed").onclick = () => $("live-feed").innerHTML = "";
+  $("live-api-key").disabled = !LIVE_PROVIDERS[settings.liveProvider].key;
+  setLiveState("off");
 }
 
 // ---- onboarding ---------------------------------------------------------
@@ -792,6 +1022,7 @@ function init() {
   $("doctor-run").onclick = runDoctor;
 
   bindSettings();
+  bindLive();
   bindPTT();
   bindOnboarding();
   renderMode();

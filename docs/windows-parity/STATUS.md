@@ -20,17 +20,22 @@
 - Laptop: upstream v0.3.0 preview installed, dry-run instant command
   ok=true on real hardware.
 
-## In progress
-- Guide overlay renderer (Win32 transparent window, companion).
-- Packaging/signing/auto-update/doctor design + prototype.
+- Guide overlay renderer: Win32 transparent click-through layered window
+  per display, excluded from capture, point/circle/arrow/highlight/
+  ellipse/line/label/step/erase/clear, companion ring, Esc clears,
+  secure-field overlap refused, draw capability only with live renderer.
+  MSVC check clean, core/windows tests pass. Pushed 66b2a9d.
+- Packaging/signing/auto-update/doctor design + prototype (7 tests).
 
 ## Not done, needs real laptop / decisions
 - Run planner agent on laptop, Muse drives a real dry-run, then
   background Notepad, guide, drive with consent.
 - Tauri shell build on Windows (tray, global shortcut, WASAPI mic,
   SAPI/WinRT TTS, overlay window, Credential Manager round-trip).
-- Public relay hosting (browser/phone without Tailscale), pairing
-  approval UI, E2E encryption, confirmation routing to Gaurav.
+- Public relay deployment choice (Cloudflare recommended, ~$5/mo;
+  Tailscale free first). Pairing approval, scopes, expiry, revocation
+  and E2E encryption prototype done, 31 tests pass, pushed 06b91a9.
+  Browser console still plaintext until libsodium bundled.
 - Signed MSI + auto-update (signing identity decision), app picker UI,
   Private-mode monitor following, Live end-to-end from Windows.
 - Full brain test suite (one backtracking test pins VM CPU).

@@ -1,11 +1,13 @@
 # Freefall Windows voice layer design
 
-Parity target: macOS Freefall voice. Hold the talk shortcut (Ctrl+Space on
-Mac), speak a task, release; optional spoken replies (off by default,
-on-device, no key); optional Live voice mode (always-on mic + screen to a
-realtime model, spoken replies opt-in). This design adds only the Windows
-client/shell pieces. The brain already does the hard parts; do not rebuild
-them.
+Parity target: macOS Freefall voice, Live-first. Freefall is the
+open-source alternative to OpenAI Skydive: the core experience is a
+realtime, always-on voice + screen session that acts mid-sentence and
+can be talked over (barge-in), not push-to-talk followed by batch
+command execution. Push-to-talk / typed Task mode is the secondary
+surface for one job at a time and for no-key (Muse planner / local)
+use. This design adds only the Windows client/shell pieces. The brain
+already does the hard parts; do not rebuild them.
 
 ## What the brain already supports (verified in upstream source)
 
@@ -49,7 +51,79 @@ them.
   a planner key set. Every run prints hosted services from
   `session.created` (planner, decider, STT company named unless local).
 
+
+## Live-first architecture (primary surface)
+
+One session, three streams, no turn-taking lockstep:
+
+    mic PCM16 24 kHz (WASAPI capture, continuous) ─┐
+    screen frames ~1 fps, burst after actions ─────┼─> brain LiveAgent
+    tool results (act/find/check/say/draw/task) ───┘    (Gemini Live /
+                                                          OpenAI Realtime /
+                                                          Qwen backends)
+    voice out PCM16 24 kHz (channel 3) ──> WASAPI render, barge-in stop
+    live.state / live.transcript / live.activity ──> shell Live surface
+
+- **Start/stop**: shell sends `live.start {provider, speak}` with the
+  provider named in disclosure first; `live.stop`, Esc twice, spoken
+  "stop", lock/sleep, or session end tears it down. Never on by
+  default, never auto-resumes. Persistent on-screen indicator (mic +
+  screen streaming) for the whole session.
+- **Capture**: WASAPI shared-mode, event-driven, default communications
+  device (picker + hot-swap), converted to mono PCM16 24 kHz, 20 ms
+  frames streamed to the brain on protocol channel 2 with a small
+  jitter ring (<=200 ms; drop oldest on stall, never build latency).
+  Mic opens on Live start and closes on stop; no pre-roll buffer kept
+  while off.
+- **Frame pump**: client capture feeds the brain, which paces frames
+  (backend max fps while the user speaks or the agent acts, burst after
+  an act line, ~1 fps idle, change-gated, held frames never sent).
+  Shell only keeps capture running and shows fps from `live.state`;
+  Private scope and password masking apply exactly as in Task mode.
+- **Playback + barge-in**: channel-3 PCM16 24 kHz to WASAPI render
+  with a short buffer (<=150 ms queued). On `live.activity
+  {who:agent, active:false, interrupted:true}` the shell flushes the
+  render queue immediately (target <50 ms to silence) and ducks any
+  tail; the brain cancels queued tool calls so the action the user
+  talked over does not run. Full-duplex backends get the same
+  treatment brain-side. Interrupt button = same flush + note to brain.
+- **Echo handling**: the agent must not hear itself. Prefer WASAPI
+  AEC (`IAudioEffectsManager`) where the device offers it; fallback is
+  reference-based ducking: while voice-out plays, attenuate capture
+  and rely on provider VAD + brain energy check for barge-in, tuned so
+  the user's voice at normal level still interrupts within ~200 ms.
+  Headset use removes most echo; doctor suggests it, never requires.
+- **Acting mid-sentence**: tool calls (act/find/check/say/draw/task)
+  run while the conversation continues; `task delegate` hands long
+  jobs to the planner (Muse route included) and the Live model keeps
+  talking, getting a note when the job ends. Every act line still goes
+  through the safety gate and confirmations; a denial skips queued
+  actions behind it.
+- **Latency budget** (mouth to first audible/action response):
+  capture frame 20 ms + network/brain hop <=50 ms + provider first
+  token/audio (dominant, provider-bound) + render buffer <=150 ms.
+  Shell-controllable total <=250 ms; anything shell-side that queues
+  (large audio buffers, frame backlog, transcript rendering) is a bug.
+  Transcripts render as partials arrive, activity chips flip on
+  `live.activity`, companion state follows listening/thinking/acting/
+  speaking.
+- **Providers and cost**: Gemini Live / OpenAI Realtime / Qwen Omni,
+  any API key, models fetched from that provider, keys in Credential
+  Manager. Shell shows estimated $/min from brain `PRICES`/`PER_MINUTE`
+  (audio-token estimate, frames/tools extra) and exact session cost
+  from brain usage summary. Same-company fallback only, named before
+  start. Muse is a delegate planner, not a realtime backend; no-key
+  use stays in Task mode. Live refused when voice is local-only.
+- **Failure**: provider disconnect/quota -> `live.state` error, shell
+  offers Task mode, session does not silently switch company or fall
+  back to recording. Network stall -> indicator shows reconnecting,
+  mic stream pauses rather than buffering speech.
+
 ## Windows pieces to build (shell, Rust/Tauri)
+
+Sections 1, 3, 4, 6 below are the secondary Task-mode path;
+section 2 capture and section 7 UI serve Live first.
+
 
 ### 1. Global talk shortcut
 - Default Ctrl+Space to match Mac, but Windows reserves/conflicts:
@@ -143,8 +217,8 @@ Same spec list as brain, presented plainly:
 - Never speak password-field content or confirmation details beyond what
   the pill shows; confirmations still need explicit user action.
 
-### 7. Live mode UI states
-Toggle in popover/tray, explicit start, persistent on-screen indicator
+### 7. Live mode UI states (primary surface, Live tab)
+Big Live toggle, explicit start, persistent on-screen indicator
 while on (mic + screen streaming), one-click stop, auto-stop on lock/
 sleep/session end. States rendered from `live.state/activity/transcript`:
 off, connecting, listening, user speaking, thinking/acting, agent
@@ -189,5 +263,7 @@ It does not capture audio or call providers; WASAPI/SAPI are shell work.
   model download UI not built (brain install function exists).
 - Provider/browser-login STT and TTS flows depend on the provider layer;
   only spec validation + disclosure are prototyped.
-- Live rendering of transcripts/activity and channel-3 playback unbuilt;
-  brain Live backends exist and are untested from Windows.
+- Live rendering of transcripts/activity now exists in the shell Live
+  tab (feed, indicators, timer/cost, interrupt); channel-3 playback,
+  WASAPI streaming and the agent live endpoint are unbuilt, brain Live
+  backends untested from Windows.
