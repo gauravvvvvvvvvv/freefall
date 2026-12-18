@@ -67,7 +67,7 @@ fn config_path() -> PathBuf {
 
 fn http(addr: &str, method: &str, path: &str, body: Option<&str>) -> Result<String, String> {
     let mut s = TcpStream::connect(addr).map_err(|e| e.to_string())?;
-    s.set_read_timeout(Some(Duration::from_secs(4))).ok();
+    s.set_read_timeout(Some(Duration::from_secs(if path == "/muse/model" { 90 } else { 4 }))).ok();
     let payload = body.unwrap_or("");
     write!(
         s,
@@ -97,8 +97,31 @@ fn log_file(name: &str) -> PathBuf {
 
 /// Sidecars log to ~/.freefall/logs/<name>.log (append). A crashed
 /// relay/agent/brain must be diagnosable from Doctor, never silent.
-fn spawn_hidden(mut cmd: Command) -> Result<Child, String> {
-    spawn_logged(cmd, "sidecar")
+#[cfg(windows)]
+fn supervise(child: &Child) -> Result<(), String> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::JobObjects::*;
+    static JOB: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    // Keep the only job handle in Nimbus. Windows closes it even on a crash.
+    unsafe {
+        let job = *JOB.get_or_init(|| {
+            let h = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if h.is_null() { return 0; }
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            if SetInformationJobObject(h, JobObjectExtendedLimitInformation,
+                (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                std::mem::size_of_val(&info) as u32) == 0 {
+                windows_sys::Win32::Foundation::CloseHandle(h);
+                return 0;
+            }
+            h as usize
+        });
+        if job == 0 || AssignProcessToJobObject(job as _, child.as_raw_handle()) == 0 {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+    }
+    Ok(())
 }
 
 fn spawn_logged(mut cmd: Command, name: &str) -> Result<Child, String> {
@@ -122,7 +145,13 @@ fn spawn_logged(mut cmd: Command, name: &str) -> Result<Child, String> {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
-    cmd.spawn().map_err(|e| e.to_string())
+    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    #[cfg(windows)]
+    if let Err(e) = supervise(&child) {
+        let _ = child.kill();
+        return Err(e);
+    }
+    Ok(child)
 }
 
 /// Write/merge config.toml. Only provider/decider/base_urls lines are
@@ -319,7 +348,9 @@ fn setup_first_run(
     } else {
         base_url
     };
-    let cfg = write_config(provider, model, base_url)?;
+    let cfg = if config_path().exists() {
+        config_path().display().to_string()
+    } else { write_config(provider, model, base_url)? };
     let home = std::env::var("USERPROFILE").unwrap_or_default();
     for sub in [".freefall", ".freefall\\models", ".freefall\\logs"] {
         let _ = std::fs::create_dir_all(PathBuf::from(&home).join(sub));
@@ -372,7 +403,7 @@ fn doctor_run(state: State<Sidecars>, auto_fix: bool) -> Result<String, String> 
     if !running(&state.brain) && auto_fix {
         let _ = brain_start(state.clone());
     }
-    check("brain running", running(&state.brain), "auto-fix restarts sidecar");
+    check("Brain available", running(&state.brain) || dir.join("brain/python/python.exe").exists(), "Starts with each task");
     check(
         "relay agent installed",
         dir.join("agent").join("relay_agent.py").exists(),
@@ -429,8 +460,38 @@ fn delete_key(vendor: String) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
+#[tauri::command]
+async fn model_action(mut data: serde_json::Value) -> Result<String,String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        data["owner"] = serde_json::json!(owner_secret());
+        http(AGENT_ADDR, "POST", "/muse/model", Some(&data.to_string()))
+    }).await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn attention(app: tauri::AppHandle, pairing: bool) {
+    use tauri_plugin_notification::NotificationExt;
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.show();
+        let _ = w.unminimize();
+        let _ = w.request_user_attention(Some(tauri::UserAttentionType::Critical));
+        let _ = w.set_focus();
+    }
+    let _ = app.notification().builder().title("Nimbus")
+        .body(if pairing {"Muse wants to connect. Review permissions in Nimbus."}
+              else {"An action needs your approval in Nimbus."}).show();
+}
+
 fn main() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _, _| {
+            if let Some(w) = app.get_webview_window("main") {
+                let _ = w.show();
+                let _ = w.unminimize();
+                let _ = w.set_focus();
+            }
+        }))
+        .plugin(tauri_plugin_notification::init())
         .manage(Sidecars::default())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .plugin(tauri_plugin_autostart::init(
@@ -447,7 +508,7 @@ fn main() {
             brain_stop,
             relay_start,
             relay_stop,
-            pairing_decide,
+            attention, model_action, pairing_decide,
             pairing_pending,
             doctor_run,
             store_key,

@@ -1,10 +1,16 @@
 # Nimbus for Windows | 18 December 2026
 
-This is an unsigned portable preview. Extract the whole Windows ZIP and open Nimbus.exe. Keep the agent, brain and bin folders beside it. The existing Freefall configuration and profile are shared. The shell writes the selected planner, local decider and base URL at startup. Back up custom provider settings before using this preview.
+This is an unsigned portable preview. Extract the whole Windows ZIP and open Nimbus.exe. Keep the agent, brain and bin folders beside it. The existing Freefall configuration and profile are shared. The shell leaves an existing config file alone at startup. Nimbus remembers the selected model in the Windows user profile. API keys and ChatGPT credentials live in Windows Credential Manager.
+
+## Choose an assistant
+
+Select Models on the home screen. Choose Muse for chat pairing, ChatGPT for browser sign-in, or Other for an API key, a local server or a demo. An account connection selects a model automatically. Change model is optional. A ChatGPT sign-in uses the public OpenAI Responses API. OpenAI API keys use separate API billing.
+
+The Windows app owns its helper processes. A request should bring Nimbus forward and request a notification once. Notifications can be suppressed by Windows settings. Only approve requests you initiated. If an old preview was left running, exit it before opening this version.
 
 ## Pairing
 
-Open Muse in the main window. Give only Muse the fresh code and the matching Muse.pyz. The archive runs on an existing Python 3.11+ interpreter without pip. It includes the WebSocket client. The older console cannot authenticate this protocol.
+Open Models and select Muse. If another assistant is active, select Use Muse. Give only Muse the fresh code and the matching Muse.pyz. The archive runs on an existing Python 3.11+ interpreter without pip. It includes the WebSocket client. The older console cannot authenticate this protocol.
 
 On the Muse VM, run these in order, substituting the displayed code. Keep the saved session file private. Only the owner should answer the Windows approval pill.
 
@@ -17,9 +23,9 @@ Default requested scopes are dry-run, guide, observe and planner. To request Dri
 
 ## Evidence and limits
 
-Verified the laptop app reached the deployed WSS relay, reported waiting_for_muse with a code, and showed Ready and Muse in Windows accessibility. A local relay test used a fake task, automatic local test approval and a synthetic planner request. It exercised wrong and consumed codes, reconnect, encrypted planner replies, Drive denial and revocation. A separate test ran the bundled brain and Windows --fake backend on a 1280x800 fixture with no model key. Neither test involved the actual Meta assistant.
+The previous preview reached the deployed WSS relay and showed Ready. The revised build still needs a Windows launch and real notification check. A local relay test used a fake task, a simulated owner using the approval endpoint and a synthetic planner request. It exercised wrong and consumed codes, reconnect, encrypted planner replies, Drive denial and revocation. A separate test ran the bundled brain and Windows --fake backend on a 1280x800 fixture with no model key. Neither test involved the actual Meta assistant.
 
-Still pending are real Muse approval, screen-based remote dry-run, hands-on Guide and Drive checks, confirmation and double-Esc tests on hardware, deployment hardening, and independent security review. Live voice, interruption, local speech, visual parity, signed installation, updates and Android remain incomplete. The Remote pane still has legacy console controls. Use the main Muse button for pairing. No remote microphone command is exposed.
+Still pending are real Muse approval, screen-based remote dry-run, hands-on Guide and Drive checks, confirmation and double-Esc tests on hardware, deployment hardening, and independent security review. Live voice, interruption, local speech, visual parity, signed installation, updates and Android remain incomplete. The Models screen replaces the separate Remote pane for pairing. No remote microphone command is exposed.
 
 ## Developer build
 
@@ -39,4 +45,4 @@ Use a clean Windows x64 checkout, Python 3.11, Rust MSVC and Node. From clients/
     python fixture_test.py
     python archive.py
 
-Run remote/test_signin.py with websockets 15.0.1 available to the test interpreter. Build outputs and credentials are not source artifacts.
+Run remote/test_signin.py with websockets 15.0.1 available to the test interpreter. Run remote/test_picker.py with the brain dependencies on PYTHONPATH, including PyJWT and cryptography. The shell DOM test uses jsdom 26.1.0. It checks that repeated polling of one request triggers just one notification and one owner response. Build outputs and credentials are not source artifacts.

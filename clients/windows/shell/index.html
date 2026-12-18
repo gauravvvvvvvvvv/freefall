@@ -17,7 +17,7 @@
       <span class="brand">Nimbus</span>
       <span class="spacer"></span>
       <span class="status"><span id="status-dot" class="dot amber"></span><span id="agent-status">Waiting for you</span></span>
-      <button id="open-muse" class="secondary-btn">Muse</button>
+      <button id="open-muse" class="secondary-btn">Models</button>
       <button id="open-settings" class="icon-btn" aria-label="Settings" title="Settings">
         <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="12" cy="12" r="3.2"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06A1.7 1.7 0 0 0 15 19.4a1.7 1.7 0 0 0-1 1.55V21a2 2 0 1 1-4 0v-.09A1.7 1.7 0 0 0 9 19.4a1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.7 1.7 0 0 0 4.6 15a1.7 1.7 0 0 0-1.55-1H3a2 2 0 1 1 0-4h.09A1.7 1.7 0 0 0 4.6 9a1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.7 1.7 0 0 0 9 4.6a1.7 1.7 0 0 0 1-1.55V3a2 2 0 1 1 4 0v.09a1.7 1.7 0 0 0 1 1.51 1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.7 1.7 0 0 0 19.4 9c.24.6.86 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.51 1z"/></svg>
       </button>
@@ -42,7 +42,7 @@
       <span class="instant" title="Instant commands need no model: scroll down, scroll up, press enter, go back">Instant: &ldquo;scroll down&rdquo;</span>
     </div>
 
-    <div class="live-row">
+    <div class="live-row" hidden>
       <span id="live-dot" class="dot grey"></span>
       <div class="live-text">
         <div class="live-title">Live</div>
@@ -147,7 +147,7 @@
       <button data-pane="safety"><span class="pane-icon amber">&#128737;</span>Safety</button>
       <button data-pane="shortcuts"><span class="pane-icon grey">&#8984;</span>Shortcuts</button>
       <button data-pane="privacy"><span class="pane-icon green">&#128274;</span>Privacy</button>
-      <button data-pane="remote"><span class="pane-icon blue">&#128241;</span>Remote</button>
+      <button hidden data-pane="remote"><span class="pane-icon blue">&#128241;</span>Remote</button>
       <button data-pane="doctor"><span class="pane-icon green">&#10010;</span>Doctor</button>
       <button data-pane="about"><span class="pane-icon grey">i</span>About</button>
     </nav>
@@ -192,11 +192,12 @@
       </div>
       <h3 class="form-head">Setup</h3>
       <div class="form-card">
-        <div class="row"><button id="rerun-onboarding" class="secondary-btn">Run onboarding again</button></div>
+        <div class="row"><button id="rerun-onboarding" class="secondary-btn">Choose assistant</button></div>
       </div>
     </div>
 
     <div class="pane" data-pane-body="voice">
+      <div hidden>
       <h3 class="form-head">Live</h3>
       <div class="form-card">
         <p class="fineprint">Live is the always-on voice + screen session: talk, it acts mid-sentence, talk over it to barge in. It needs a realtime model; Muse plans delegated jobs behind it.</p>
@@ -220,7 +221,7 @@
         <label class="check-row"><span>Agent voice in Live</span>
           <span class="switch small"><input type="checkbox" id="set-live-speak"><span class="track"></span></span></label>
       </div>
-      <h3 class="form-head">Push to talk</h3>
+      </div><h3 class="form-head">Push to talk</h3>
       <div class="form-card">
         <label class="field-label" for="set-stt">Speech to text</label>
         <select id="set-stt" class="text-field">
@@ -236,52 +237,60 @@
     </div>
 
     <div class="pane" data-pane-body="models">
-      <h3 class="form-head">Brain</h3>
-      <div class="form-card">
-        <label class="field-label" for="set-provider">Planner</label>
-        <select id="set-provider" class="text-field">
-          <option value="muse">Muse planner (no key)</option>
-          <option value="demo">Demo (scripted, offline)</option>
-          <option value="chatgpt">ChatGPT plan (sign in, no key)</option>
-          <option value="openai">OpenAI (API key)</option>
-          <option value="anthropic">Anthropic (sign in or API key)</option>
-          <option value="gemini">Google Gemini (API key)</option>
-          <option value="deepseek">DeepSeek (API key)</option>
-          <option value="openrouter">OpenRouter (API key)</option>
-          <option value="custom">Custom OpenAI-compatible (base URL + key)</option>
-          <option value="local">Local: Ollama / LM Studio / vLLM</option>
-        </select>
-        <div id="login-row" class="row wrap hidden">
-          <button id="login-chatgpt" class="secondary-btn">Sign in with ChatGPT</button>
-          <button id="login-claude" class="secondary-btn">Sign in with Claude</button>
-          <span class="fineprint" id="login-note">Browser sign-in, no API key. Tokens stay in Windows Credential Manager.</span>
-          <input id="login-code" class="text-field hidden" autocomplete="off" placeholder="Paste the code Claude shows you">
-          <button id="login-code-submit" class="secondary-btn hidden">Finish sign-in</button>
+      <section id="picker">
+        <h2>Choose your assistant</h2>
+        <p id="model-current" class="muted" aria-live="polite">Checking your selection…</p>
+        <div class="choices" role="group" aria-label="Assistant">
+          <button data-source="muse"><strong>Muse</strong><small>Pair from chat</small></button>
+          <button data-source="chatgpt"><strong>ChatGPT</strong><small>Browser sign-in</small></button>
+          <button data-source="more"><strong>Other</strong><small>API key or local</small></button>
         </div>
-        <label class="field-label" for="set-model">Model</label>
-        <input id="set-model" class="text-field" autocomplete="off">
-        <label class="field-label" for="set-decider">Safety / decision model</label>
-        <select id="set-decider" class="text-field">
-          <option value="local">Local offline checker</option>
-          <option value="hosted">Hosted decision model</option>
-        </select>
-      </div>
-      <h3 class="form-head">API keys</h3>
-      <div class="form-card">
-        <label class="field-label" for="set-api-key">API key</label>
-        <input id="set-api-key" type="password" class="text-field" autocomplete="off" placeholder="stored in Windows Credential Manager, never here">
-        <p class="fineprint" id="key-note">Keys stay in Windows Credential Manager. Nimbus hands the selected model's key only to the brain it starts on this PC: never over the network, never to files or logs.</p>
-        <label class="field-label" for="set-base-url">Base URL (custom / local)</label>
-        <input id="set-base-url" class="text-field" autocomplete="off" placeholder="http://127.0.0.1:11434/v1">
+        <div id="picker-muse"><div class="form-card">
+        <p class="fineprint">Copy this code into your Muse chat, then allow the request here. The code works once for 10 minutes.</p>
+        <div id="muse-signin-waiting">
+          <label class="field-label">Login code</label>
+          <div class="row wrap">
+            <span id="muse-login-code" class="login-code">----</span>
+            <button id="muse-copy-code" class="secondary-btn">Copy</button>
+            <span id="muse-code-expiry" class="muted small"></span>
+          </div>
+          <p class="fineprint">Muse receives your screen and tasks over an encrypted connection. Drive always asks first. <span hidden id="muse-code-inline"></span></p>
+        </div>
+        <div id="muse-signin-connected" class="hidden">
+          <p><strong>Connected to Muse</strong></p>
+          <p class="fineprint" id="muse-connected-detail"></p>
+          <button id="muse-revoke" class="secondary-btn">Revoke</button>
+        </div>
         <div class="row wrap">
-          <button id="fetch-models" class="secondary-btn">Fetch models</button>
-          <input id="model-search" class="text-field grow" placeholder="search models">
+          <button id="muse-connect" class="primary-btn">New code</button>
+          <span id="muse-signin-status" class="muted small">not connected</span>
         </div>
-        <p id="fetch-status" class="fineprint"></p>
-        <ul id="model-list" class="model-list"></ul>
       </div>
+</div>
+        <div id="picker-other" class="form-card hidden">
+          <label for="set-provider">Service</label>
+          <select id="set-provider" class="text-field">
+            <option value="openai">OpenAI API</option><option value="anthropic">Anthropic</option>
+            <option value="gemini">Google Gemini</option><option value="local">On this PC</option>
+            <option value="custom">Custom server</option><option value="openrouter">OpenRouter</option>
+            <option value="deepseek">DeepSeek</option><option value="demo">Offline demo</option>
+          </select>
+          <div id="server-field"><label for="set-base-url">Server address</label>
+            <input id="set-base-url" class="text-field" autocomplete="off"></div>
+          <div id="key-field"><label for="set-api-key">API key</label>
+            <input id="set-api-key" class="text-field" type="password" autocomplete="off" placeholder="Paste your key">
+            <small>Saved in Windows Credential Manager.</small></div>
+        </div>
+        <p id="picker-hint"></p>
+        <button class="primary-btn" id="connect-service">Connect</button>
+        <p role="status" id="model-message"></p>
+        <details id="model-advanced" hidden>
+          <summary>Change model</summary>
+          <select aria-label="Model" id="choose-model" class="text-field"></select>
+        </details>
+        <button id="picker-done" class="secondary-btn">Back to tasks</button>
+      </section>
     </div>
-
     <div class="pane" data-pane-body="safety">
       <h3 class="form-head">Safety</h3>
       <div class="form-card">
@@ -333,28 +342,6 @@
     </div>
 
     <div class="pane" data-pane-body="remote">
-      <h3 class="form-head">Sign in with Muse</h3>
-      <div class="form-card">
-        <p class="fineprint">Paste this single-use code into your Muse chat. It expires in 10 minutes. Muse can receive your screen and task through the encrypted Cloudflare relay. Drive needs your permission each time.</p>
-        <div id="muse-signin-waiting">
-          <label class="field-label">Login code</label>
-          <div class="row wrap">
-            <span id="muse-login-code" class="login-code">----</span>
-            <button id="muse-copy-code" class="secondary-btn">Copy</button>
-            <span id="muse-code-expiry" class="muted small"></span>
-          </div>
-          <p class="fineprint">Only share this code with Muse. Approve the request on this PC. <span hidden id="muse-code-inline"></span></p>
-        </div>
-        <div id="muse-signin-connected" class="hidden">
-          <p><strong>Connected to Muse</strong></p>
-          <p class="fineprint" id="muse-connected-detail"></p>
-          <button id="muse-revoke" class="secondary-btn">Revoke</button>
-        </div>
-        <div class="row wrap">
-          <button id="muse-connect" class="primary-btn">New code</button>
-          <span id="muse-signin-status" class="muted small">not connected</span>
-        </div>
-      </div>
       <h3 class="form-head">Remote console</h3>
       <div class="form-card">
         <label class="field-label" for="remote-agent-url">Agent address</label>
@@ -447,33 +434,7 @@
   <span id="confirm-in" class="muted">in 30 s</span></span>
   <span class="confirm-sep"></span>
   <button id="confirm-cancel" class="cancel-pill">Cancel</button>
-  <button id="confirm-now" class="now-btn">Now</button>
-</div>
-
-<!-- Onboarding (mac: sky gradient, floating pills, step dashes) -->
-<div id="onboarding" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="ob-title">
-  <div class="ob-card">
-    <div class="ob-sky" aria-hidden="true">
-      <span class="ob-pill" style="left:12%;top:22%">Muse</span>
-      <span class="ob-pill" style="left:44%;top:8%">Local</span>
-      <span class="ob-pill" style="left:56%;top:30%">Anthropic</span>
-      <span class="ob-pill" style="left:30%;top:52%">OpenAI</span>
-      <span class="ob-pill" style="right:8%;top:52%">Gemini</span>
-      <span class="drop ob-drop idle"></span>
-    </div>
-    <div class="ob-body-wrap">
-      <div class="ob-steps"><span id="ob-dashes"></span><span id="ob-step" class="muted"></span></div>
-      <h2 id="ob-title">Pick a model</h2>
-      <p id="ob-subtitle" class="ob-subtitle"></p>
-      <div id="ob-body"></div>
-      <div class="ob-footer">
-        <button id="ob-back" class="link-btn">Back</button>
-        <span class="spacer"></span>
-        <button id="ob-skip" class="link-btn">Skip for now</button>
-        <button id="ob-next" class="ob-continue">Continue</button>
-      </div>
-    </div>
-  </div>
+  <button id="confirm-now" class="now-btn">Allow</button>
 </div>
 
 <div id="toast" class="hidden" role="status"></div>
