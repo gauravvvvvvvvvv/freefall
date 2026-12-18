@@ -543,6 +543,8 @@ replies = {}                  # id -> queue of reply text
 state = {"proc": None, "approved": False, "last_log": [], "pending": None, "decided": False}
 lock = threading.Lock()
 
+from live_local import Live, launch, shortcut
+LIVE = Live(Path(BIN).parent)
 PROFILE = Path.home() / ".freefall" / "planner.json"
 MODEL_LOCK = threading.RLock()
 DEFAULT = {"provider":"muse", "model":"muse", "baseUrl":""}
@@ -666,6 +668,7 @@ def extract(payload):
     return system, text, image
 
 def stop_all():
+    LIVE.stop()
     with lock:
         state.update(approved=False, pending=None, decided=True, decision_id=None)
         if state["proc"] and state["proc"].poll() is None:
@@ -687,7 +690,7 @@ def emergency_watch():
         down = bool(ctypes.windll.user32.GetAsyncKeyState(27) & 0x8000)
         if down and not previous:
             now = time.monotonic()
-            if now - last < .7:
+            if now - last < 1.0:
                 stop_all()
                 with open(RELAY_COMMAND_FILE, "w") as f:
                     json.dump({"action": "revoke", "id": uuid.uuid4().hex}, f)
@@ -845,8 +848,9 @@ class H(BaseHTTPRequestHandler):
             self.send_json(status)
         elif self.route == "/muse/status":
             self.send_json({"ok": True, "allowed": sorted(ALLOWED),
-                            "task_running": state["proc"] is not None
-                            and state["proc"].poll() is None,
+                            "task_running": state.get("running",False),
+                            "run_id":state.get("run_id"), "exit_code":state.get("exit_code"),
+                            "executed":state.get("executed",0),"previewed":state.get("previewed",0),
                             "log": state["last_log"][-30:]})
         else:
             self.send_json({"error": "not_found"}, 404)
@@ -893,7 +897,42 @@ class H(BaseHTTPRequestHandler):
             m = self.body()
             if not OWNER or m.get("owner") != OWNER:
                 return self.send_json({"error":"owner_only"},403)
-            if m.get("action") == "task":
+            action = m.get("action")
+            if action in ("listen", "mute"):
+                return self.send_json(LIVE.poll(m))
+            if action == "end":
+                stop_all()
+                return self.send_json({"ok":True})
+            if action == "start":
+                try:
+                    selected = profile()
+                    if selected["provider"] == "demo":
+                        return self.send_json({"error":"Choose a connected assistant first."},400)
+                    return self.send_json(LIVE.start(selected,m.get("private"),planner_env(selected)))
+                except Exception:
+                    return self.send_json({"error":"Could not start voice and screen. Check Models and microphone access."},400)
+            if action == "local":
+                # Only the native owner bridge may request local shortcuts or live control.
+                selected = profile()
+                if m.get("session") and not LIVE.valid(m,selected):
+                    return self.send_json({"error":"Session changed. Start Live again."},409)
+                if state.get("running") or state["pending"]:
+                    return self.send_json({"error":"Stop the current task first."},409)
+                item = shortcut(m.get("text","")) if not m.get("private") else None
+                if item and selected["provider"] != "demo":
+                    try:
+                        return self.send_json(launch(item))
+                    except OSError:
+                        return self.send_json({"error":"Windows could not open "+item[2]},400)
+                if selected["provider"] == "muse":
+                    try:
+                        if not json.loads(Path(RELAY_STATUS_FILE).read_text()).get("session"):
+                            raise ValueError()
+                    except (OSError,ValueError):
+                        return self.send_json({"error":"Connect Muse in Models first."},409)
+                m["mode"] = "dry-run" if selected["provider"]=="demo" else "drive"
+                return self.task(m)
+            if action == "task":
                 return self.task(m)
             try:
                 with MODEL_LOCK:
@@ -1051,7 +1090,9 @@ class H(BaseHTTPRequestHandler):
             return self.send_json({"error": "invalid_task"}, 400)
         if m.get("private") is not None and not isinstance(m["private"], str):
             return self.send_json({"error": "invalid_target"}, 400)
-        if mode == "drive" and not owner_prompt("Allow Drive to use your mouse and keyboard for this task? " + m.get("text", ""), 30):
+        local_session = bool(OWNER and m.get("owner")==OWNER and not m.get("remote")
+                             and LIVE.valid(m,selected))
+        if mode == "drive" and not local_session and not owner_prompt("Allow screen and input control for this task? " + m.get("text", ""), 30):
             return self.send_json({"error": "drive_denied"}, 403)
         with lock:
             if state["proc"] and state["proc"].poll() is None:
@@ -1076,8 +1117,15 @@ class H(BaseHTTPRequestHandler):
                     cmd += ["--private", m["private"]]
                 if mode == "drive":
                     cmd += ["--allow-drive"]
+                if local_session:
+                    warm = LIVE.warm()
+                    if warm:
+                        cmd += ["--brain",warm["FREEFALL_OWNER_BRAIN"]]
+                        extra.update(warm)
                 cmd += ["--yes"]  # consent already given at approval above
-            state["last_log"] = []
+            if local_session and not LIVE.valid(m,selected):
+                return self.send_json({"error":"Session ended."},409)
+            state.update(last_log=[],exit_code=None,executed=0,previewed=0,mode=mode,run_id=uuid.uuid4().hex)
             nonce = uuid.uuid4().hex
             state["proc"] = subprocess.Popen(
                 stdin=subprocess.PIPE, env={**os.environ, **extra, "FREEFALL_PILL_NONCE": nonce,
@@ -1085,13 +1133,19 @@ class H(BaseHTTPRequestHandler):
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 args=cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                 text=True, errors="replace")
+            state["running"] = True
             audit("task_start", mode=mode, text=m.get("text"),
                   private=m.get("private"))
             threading.Thread(target=self.pump, args=(state["proc"], nonce), daemon=True).start()
-        self.send_json({"ok": True, "mode": mode})
+        self.send_json({"ok": True, "mode": mode, "run_id":state["run_id"]})
 
     def pump(self, proc, nonce):
         for line in proc.stdout:
+            if state["proc"] is not proc: return
+            if line.startswith(nonce+"result "):
+                _,executed,previewed = line.split()
+                state.update(executed=int(executed),previewed=int(previewed))
+                continue
             if line.startswith(nonce):
                 prompt = json.loads(line[len(nonce):])
                 ok = owner_prompt(prompt["summary"], min(30, prompt["seconds"]))
@@ -1101,7 +1155,11 @@ class H(BaseHTTPRequestHandler):
                 continue
             state["last_log"].append(line.rstrip())
             print("[freefall]", line.rstrip(), flush=True)
-        audit("task_end", exit=proc.wait())
+        code=proc.wait()
+        with lock:
+            if state["proc"] is proc:
+                state.update(running=False,exit_code=code)
+        audit("task_end", exit=code)
 
 if __name__ == "__main__":
     print(f"Muse planner agent starting, allowed modes: "

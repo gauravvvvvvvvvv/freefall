@@ -3,10 +3,16 @@
  "app": {
   "windows": [
    {
-    "height": 716,
+    "height": 126,
     "label": "main",
     "title": "Nimbus",
-    "width": 444
+    "width": 382,
+    "decorations": false,
+    "transparent": true,
+    "alwaysOnTop": true,
+    "resizable": false,
+    "shadow": false,
+    "visible": false
    }
   ],
   "withGlobalTauri": true
@@ -26,7 +32,8 @@
    "agent/login.py": "agent/login.py",
    "agent/providers.py": "agent/providers.py",
    "agent/e2e.py": "agent/e2e.py",
-   "agent/vendor/": "agent/vendor/"
+   "agent/vendor/": "agent/vendor/",
+   "agent/live_local.py": "agent/live_local.py"
   },
   "windows": {},
   "icon": [

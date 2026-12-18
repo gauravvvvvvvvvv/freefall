@@ -109,6 +109,7 @@ function saveHistory() {
   localStorage.setItem(LS_HISTORY, JSON.stringify(history.slice(0, 100)));
 }
 function toast(msg) {
+  if (!document.body.classList.contains("sheet-open")) {message(msg);return;}
   const t = $("toast"); t.textContent = msg; t.classList.remove("hidden");
   setTimeout(() => t.classList.add("hidden"), 3200);
 }
@@ -232,27 +233,8 @@ function drawInk(kind) {
 }
 
 // ---- modes, scope, tasks --------------------------------------------
-const MODE_HELP = {
-  "dry-run": "Shows what it would do. Nothing is clicked.",
-  background: "Acts in your apps while you keep working. Your pointer stays put.",
-  drive: "Uses your real mouse and keyboard. Move to take over.",
-  guide: "Explains, points and draws. You do the clicking; it never acts.",
-};
-function currentScope() {
-  return document.querySelector('input[name="scope"]:checked')?.value || "whole";
-}
-function renderMode() {
-  document.querySelectorAll("#mode-picker button").forEach((b) => {
-    b.classList.toggle("active", b.dataset.mode === settings.mode);
-    b.disabled = b.dataset.mode === "drive" && !settings.driveAllowed;
-    b.title = b.disabled ? "Enable Drive in Settings > Safety first" : "";
-  });
-  $("mode-help").textContent = MODE_HELP[settings.mode];
-  $("drive-consent-row").classList.toggle("hidden", settings.mode !== "drive");
-  $("drive-consent").checked = !!settings.driveConsent;
-  $("scope-badge").textContent = settings.mode +
-    (currentScope() === "private" ? " · private" : "");
-  $("private-row").classList.toggle("hidden", currentScope() !== "private");
+function renderMode(){
+  $("private-row").classList.toggle("hidden",settings.scope!=="private");
 }
 // ---- Now card (mac now/stepRow) ---------------------------------------
 let nowTimer = null, nowStarted = 0;
@@ -280,16 +262,11 @@ function nowStart(title) {
       Math.floor(sec / 60) + ":" + String(sec % 60).padStart(2, "0");
   };
   tick(); nowTimer = setInterval(tick, 500);
-  renderSteps([{ status: "active", text: "Planning" },
-               { status: "todo", text: "Acting" },
-               { status: "todo", text: "Check the result" }]);
+  renderSteps([{status:"active",text:"Working"}]);
 }
-function nowFinish(ok, note) {
+function nowFinish(ok,note){
   clearInterval(nowTimer);
-  renderSteps([
-    { status: "done", text: "Planned" },
-    { status: ok ? "done" : "failed", text: note || (ok ? "Done" : "Stopped") },
-  ]);
+  renderSteps([{status:ok?"done":"failed",text:note}]);
   setStatus(ok ? "Ready" : "Waiting for you", ok ? "green" : "amber");
 }
 function addHistory(entry) {
@@ -309,7 +286,7 @@ function renderHistory() {
     list.innerHTML = "";
     for (const h of history.slice(0, full ? 100 : 4)) {
       const li = document.createElement("li");
-      const done = !/offline|denied|failed/.test(h.status);
+      const done = !h.failed && !/offline|denied|failed/.test(h.status);
       li.innerHTML = `<span class="glyph" style="width:17px;height:17px;border-radius:50%;
         display:grid;place-items:center;font-size:9px;font-weight:800;
         color:var(--canopy);background:var(--canopy-soft)">${done ? "\u2713" : "\u2715"}</span>
@@ -317,7 +294,7 @@ function renderHistory() {
       li.children[1].textContent = h.text;
       li.children[1].title = `${new Date(h.ts).toLocaleString()} · ${h.mode}` +
         (h.private ? ` · private ${h.private}` : "") + ` · ${h.status}`;
-      li.children[2].textContent = ago(h.ts);
+      li.children[2].textContent = (h.mode==="dry-run"?"Preview · ":"")+ago(h.ts);
       if (full) {
         const rerun = document.createElement("button");
         rerun.textContent = "Run again"; rerun.className = "link-btn";
@@ -330,70 +307,193 @@ function renderHistory() {
   fill($("history-list"), false);
   fill($("history-full"), true);
 }
-async function sendTask(text, mode, privateApp) {
-  text = (text || "").trim();
-  if (!text) { toast("Type a task first"); return; }
-  if (mode === "drive" && !settings.driveConsent) {
-    toast("Drive needs the consent toggle first"); setCompanion("paused");
+let session="", sessionTarget="", starting=false, activeTurn=0, nextTurn=0, showUntil=0, pollLoop=false;
+let previousHeight=0, previousSheet=false, messageTimer, previewTick=0;
+const visible = id => !$(id).hidden;
+function sizeBar() {
+  const sheet=document.body.classList.contains("sheet-open");
+  let h=sheet?716:126;
+  if (!sheet) {
+    if(visible("turn-message"))h=220;
+    if(visible("quick-menu"))h=236;
+    if(visible("live-consent"))h=410;
+    if(visible("preview-panel"))h=390;
+    if(!$("confirm-pill").classList.contains("hidden"))h=390;
+  }
+  if(h!==previousHeight || sheet!==previousSheet) {
+    previousHeight=h; previousSheet=sheet;
+    shell("pill_size",{height:h,sheet});
+  }
+}
+function closeExtras(){
+  ["quick-menu","live-consent","preview-panel"].forEach(id=>$(id).hidden=true);
+  $("frame-local").removeAttribute("src");
+  sizeBar();
+}
+function message(text,duration=3500) {
+  clearTimeout(messageTimer);
+  $("turn-message").textContent=text;
+  $("turn-message").hidden=!text;
+  showUntil=Date.now()+duration;
+  sizeBar();
+  if(duration)messageTimer=setTimeout(()=>{$("turn-message").hidden=true;sizeBar();},duration);
+}
+function idleHint() {
+  $("command").placeholder=session ? "Listening…" : "Control computer";
+}
+function resetVoice(){
+  session="";starting=false;
+  $("control").classList.remove("hearing","muted-mic");
+  $("screen-state").hidden=true;
+  $("microphone").title="Start Live";
+  $("microphone").setAttribute("aria-label","Start Live");
+  $("cloud-button").style.removeProperty("--pulse");
+  closeExtras(); idleHint();
+}
+async function endControl(){
+  const hadSession=session||starting;
+  nextTurn++; activeTurn=0;
+  clearInterval(logPoll);
+  if(!$("confirm-pill").classList.contains("hidden"))$("confirm-cancel").click();
+  resetVoice();
+  try {
+    if(tauriInvoke) await nativeModel({action:"end"});
+    else await api("/muse/stop",{});
+    message(hadSession?"Mic and screen off":"Stopped",1750);
+  }catch{message("Connection lost. Press Esc twice to stop.",6000);}
+}
+function requestLive(){
+  if(starting)return;
+  if(session){
+    nativeModel({action:"mute",session}).catch(()=>endControl());
     return;
   }
-  if (mode === "background" && !privateApp) {
-    toast("Background mode needs a private app name"); return;
-  }
-  setCompanion("thinking");
-  nowStart(text);
-  setStatus("Working", "orange");
-  logLine(`task (${mode}${privateApp ? ", private " + privateApp : ""}): ${text}`);
+  closeExtras();
+  if(settings.scope==="private"&&!settings.privateApp){message("Choose an app in Settings → Privacy first.");return;}
+  const where=settings.scope==="private"?settings.privateApp:"your primary display";
+  $("live-notice").textContent="Windows listens on this PC and captures "+where+". "+(PROVIDERS[settings.provider]?.label || "Your assistant")+" receives task text and screen frames for AI tasks. Browser searches go directly to the site.";
+  $("live-consent").hidden=false;sizeBar();
+}
+async function beginVoice(){
+  if(starting||session)return;
+  starting=true;closeExtras();message("Starting microphone and screen…",0);
+  sessionTarget=settings.scope==="private"?settings.privateApp:"";
   try {
-    const task = { text, mode, private: privateApp || undefined };
-    if (settings.provider==="muse" && !(await api("/muse/relay-status")).session) {
-      openModels(); $("model-message").textContent="Ask Muse to connect and stay online for this task."; throw Error("Connect Muse first.");
+    const result=await nativeModel({action:"start",private:sessionTarget});
+    if(!starting){await nativeModel({action:"end"});return;}
+    session=result.token;starting=false;
+    pollVoice();
+  }catch(e){resetVoice();message(e.message||String(e),6000);}
+}
+async function pollVoice(){
+  if(pollLoop)return;
+  pollLoop=true;
+  let first=true;
+  try{
+    while(session){
+      const token=session;
+      const preview=visible("preview-panel") && Date.now()>previewTick;
+      if(preview)previewTick=Date.now()+600;
+      const s=await nativeModel({action:"listen",session,preview});
+      if(token!==session)continue;
+      if(s.ended){resetVoice();message(s.reason);break;}
+      if(preview&&s.preview&&visible("preview-panel"))$("frame-local").src="data:image/jpeg;base64,"+s.preview;
+      $("screen-state").hidden=!s.frames;
+      $("screen-state").title="Local screen preview · "+s.frames+" frames";
+      $("control").classList.toggle("hearing",s.listening);
+      $("control").classList.toggle("muted-mic",s.muted);
+      $("microphone").title=s.muted?"Resume microphone":"Mute microphone";
+      $("microphone").setAttribute("aria-label",$("microphone").title);
+      $("cloud-button").style.setProperty("--level",Math.min(22,6+s.level*.35)+"px");
+      $("cloud-button").style.setProperty("--pulse",String(1+Math.min(.12,s.level/420)));
+      if(!activeTurn)$("command").placeholder=s.muted?"Mic muted":s.partial||(s.listening?"Listening…":"Starting…");
+      if(first&&s.listening&&s.frames){first=false;message("Listening · say “open YouTube”",2200);}
+      for(const [kind,words] of s.events){
+        if(kind!=="command"){if(!activeTurn)message(words,1300);continue;}
+        if(/^(stop|stop listening|end session|cancel task)[.!]?$/i.test(words.trim())){await endControl();break;}
+        if(!$("confirm-pill").classList.contains("hidden") || document.body.classList.contains("sheet-open")) continue;
+        if(activeTurn){message("Say “stop” to interrupt the current task.");continue;}
+        sendTask(words);
+      }
+      await new Promise(r=>setTimeout(r,150));
     }
-    const r = tauriInvoke ? await nativeModel({action:"task",...task}) : await api("/muse/task",task);
-    if (!r.ok) throw Error(r.error || "Task declined");
-    agentOnline = true;
-    logLine("agent accepted: " + JSON.stringify(r));
-    addHistory({ text, mode, private: privateApp || "", status: "running" });
-    setCompanion("working");
-    pollTaskLog();
-  } catch (e) {
-    const why = e.body?.error || e.message;
-    logLine("task not started: " + why);
-    addHistory({ text, mode, private: privateApp || "",
-      status: agentOnline ? "denied: " + why : "offline" });
-    setCompanion("error");
-    nowFinish(false, "Not started: " + why);
-    refreshStatus();
+  }catch(e){await endControl();message(e.message||"Voice disconnected");}
+  finally{pollLoop=false;}
+}
+function bindControl(){
+  $("handle").onmousedown=()=>shell("drag_pill");
+  $("microphone").onclick=requestLive;
+  $("consent-no").onclick=closeExtras;
+  $("consent-yes").onclick=beginVoice;
+  $("end-control").onclick=endControl;
+  $("cloud-button").onclick=()=>{
+    const opening=!visible("quick-menu");
+    closeExtras();$("quick-menu").hidden=!opening;sizeBar();
+  };
+  $("screen-state").onclick=()=>{
+    const opening=!visible("preview-panel");
+    closeExtras();$("preview-panel").hidden=!opening;sizeBar();
+  };
+  $("hide-preview").onclick=closeExtras;
+  $("menu-model").onclick=openModels;
+  $("menu-history").onclick=()=>showView("history");
+  $("menu-settings").onclick=()=>{showView("settings");showPane("general");};
+  $("menu-quit").onclick=async()=>{await endControl();shell("quit_nimbus");};
+  $("command").onkeydown=e=>{
+    if(e.key==="Enter"&&!e.isComposing&&!activeTurn){
+      const text=e.target.value.trim();
+      if(text){e.target.value="";closeExtras();sendTask(text);}
+    }
+    if(e.key==="Escape")closeExtras();
+  };
+  sizeBar();
+}
+function recordResult(text,mode,note,ok){
+  activeTurn=0;
+  nowFinish(ok,note);idleHint();message(note,ok?3500:6500);
+  addHistory({text,mode,status:note,failed:!ok});
+}
+async function sendTask(text){
+  text=(text||"").trim();
+  if(!text||activeTurn)return;
+  const turn=++nextTurn;activeTurn=turn;
+  const mode=session?"Live":"Request";
+  const target=session?sessionTarget:settings.scope==="private"?settings.privateApp:"";
+  if(settings.scope==="private"&&!target){recordResult(text,mode,"Choose a private app in Settings first.",false);return;}
+  nowStart(text);$("command").placeholder=text;
+  message(text,0);
+  try{
+    const r=await nativeModel({action:"local",text,session,private:target});
+    if(turn!==nextTurn)return;
+    if(r.instant){recordResult(text,mode,r.note,true);return;}
+    if(!r.ok)throw Error(r.error||"Request declined");
+    message("Working on “"+text+"”",0);
+    let seen=0;
+    while(turn===nextTurn){
+      await new Promise(resolve=>setTimeout(resolve,260));
+      if(turn!==nextTurn)return;
+      const s=await api("/muse/status",null,3500);
+      if(turn!==nextTurn)return;
+      if(s.run_id!==r.run_id)throw Error("Task changed. Check the current window.");
+      const lines=s.log||[];
+      for(;seen<lines.length;seen++)logLine(lines[seen]);
+      if(s.task_running)continue;
+      const problem=lines.find(x=>/ok=false|brain error|stopped:|^error:|confirm false/i.test(x));
+      const said=lines.filter(x=>x.startsWith("say: ")).at(-1)?.slice(5);
+      if(problem||s.exit_code!==0) throw Error(problem||lines.at(-1)||"The task stopped.");
+      if(s.previewed||r.mode==="dry-run")recordResult(text,mode,"Preview only. No input was sent.",true);
+      else if(s.executed)recordResult(text,mode,said||("Sent "+s.executed+" input action"+(s.executed===1?"":"s")+"."),true);
+      else recordResult(text,mode,said||"No action was taken. Try a more specific request.",!!said);
+      return;
+    }
+  }catch(e){
+    if(turn!==nextTurn)return;
+    const reason=e.message||String(e);
+    recordResult(text,mode,reason==="drive_denied"?"Control declined. Nothing changed.":reason,false);
   }
 }
-let logPoll = null;
-function pollTaskLog() {
-  clearInterval(logPoll);
-  let seen = 0;
-  logPoll = setInterval(async () => {
-    try {
-      const s = await api("/muse/status", null, 3500);
-      const lines = s.log || [];
-      for (; seen < lines.length; seen++) logLine(lines[seen]);
-      if (!s.task_running) {
-        clearInterval(logPoll);
-        if (history[0]?.status === "running") {
-          history[0].status = "finished"; saveHistory(); renderHistory();
-        }
-        setCompanion("done");
-        nowFinish(true, "Done");
-        logLine("task finished");
-      }
-    } catch { clearInterval(logPoll); refreshStatus(); }
-  }, 1500);
-}
-async function stopAll() {
-  if (live.on) liveEnd("global stop");
-  setCompanion("paused");
-  nowFinish(false, "Stopped");
-  try { await api("/muse/stop", {}); logLine("stop sent"); toast("Stopped"); }
-  catch { logLine("stop failed: agent offline. Esc twice on the laptop stops it."); }
-}
+let logPoll=null;
+async function stopAll(){await endControl();}
 
 // ---- remote console + planner inbox ----------------------------------
 async function plannerPollLoop() {
@@ -579,7 +679,7 @@ function bindSettings() {
     });
   }
   const checks = [
-    ["set-live-speak", "liveSpeak"], ["set-spoken", "spoken"], ["set-drive-allowed", "driveAllowed"],
+    ["set-live-speak", "liveSpeak"], ["set-spoken", "spoken"],
     ["set-app-notes", "appNotes"], ["set-autostart", "autostart"],
     ["set-autoupdate", "autoupdate"],
   ];
@@ -668,7 +768,7 @@ function showConfirm(text, onAnswer, seconds = 30) {
   const pill = $("confirm-pill");
   $("confirm-text").textContent = text;
   $("confirm-now").textContent = "Allow";
-  pill.classList.remove("hidden");
+  closeExtras();pill.classList.remove("hidden");sizeBar();
   setCompanion("paused");
   let left = Math.max(1, Math.floor(seconds));
   const ring = () => {
@@ -683,7 +783,7 @@ function showConfirm(text, onAnswer, seconds = 30) {
   const finish = (ok) => {
     if(answered) return; answered = true;
     clearInterval(confirmTimer);
-    pill.classList.add("hidden");
+    pill.classList.add("hidden");sizeBar();
     logLine("confirmation " + (ok ? "approved" : "denied/timed out") + ": " + text);
     setCompanion(ok ? "working" : "idle");
     onAnswer?.(ok);
@@ -707,19 +807,12 @@ async function runDoctor() {
     try { allowed = (await api("/muse/status", null, 3500)).allowed || []; }
     catch { /* already reported */ }
   }
-  rows.push([allowed.includes(settings.mode),
-    `Mode "${settings.mode}" allowed by agent scope`,
-    allowed.length ? "allowed: " + allowed.join(", ") : "unknown while offline"]);
+  rows.push([allowed.includes("drive"), "Desktop control", "Requires your permission"]);
   const p = PROVIDERS[settings.provider] || PROVIDERS.muse;
   rows.push([settings.provider === "muse" || settings.provider === "demo" ||
       settings.provider === "chatgpt" || !!settings.model,
     "Planner: " + p.label + (settings.model ? " · " + settings.model : ""),
     settings.model ? "" : "fetch and pick a model, or use Muse planner"]);
-  rows.push([settings.mode !== "drive" || settings.driveConsent,
-    "Drive consent", settings.mode === "drive" && !settings.driveConsent
-      ? "turn on Allow Drive mode in Settings > Safety" : ""]);
-  rows.push([settings.mode !== "background" || !!settings.privateApp,
-    "Private app for Background mode", settings.privateApp || "not set"]);
   const mic = await navigator.permissions?.query({ name: "microphone" })
     .then((r) => r.state).catch(() => "unknown");
   rows.push([mic === "granted", "Microphone permission: " + mic,
@@ -1014,6 +1107,9 @@ function bindLive() {
 
 // ---- init ----------------------------------------------------------------
 function showView(name) {
+  closeExtras();
+  document.body.classList.toggle("sheet-open",name!=="popover");
+  sizeBar();
   document.querySelectorAll(".view").forEach((v) =>
     v.classList.toggle("active", v.id === "view-" + name));
   document.querySelectorAll("#tabs button").forEach((x) =>
@@ -1046,33 +1142,10 @@ function init() {
     try { window.close(); } catch { /* browser console */ }
     toast("Stopped. Close the window to quit.");
   };
-  document.querySelectorAll("#mode-picker button").forEach((b) => {
-    b.onclick = () => {
-      settings.mode = b.dataset.mode;
-      if (settings.mode === "background" && currentScope() !== "private") {
-        settings.scope = "private";
-        document.querySelector('input[name="scope"][value="private"]').checked = true;
-      }
-      saveSettings(); renderMode();
-    };
-  });
-  document.querySelectorAll('input[name="scope"]').forEach((r) => {
-    r.checked = r.value === settings.scope;
-    r.onchange = () => { settings.scope = r.value; saveSettings(); renderMode(); };
-  });
   $("private-app").value = settings.privateApp;
   $("private-app").onchange = (e) => {
     settings.privateApp = e.target.value.trim(); saveSettings();
   };
-  $("drive-consent").onchange = (e) => {
-    settings.driveConsent = e.target.checked; saveSettings();
-  };
-  $("send-task").onclick = () => sendTask($("ask").value, settings.mode,
-    currentScope() === "private" || settings.mode === "background"
-      ? $("private-app").value.trim() : "");
-  $("ask").addEventListener("keydown", (e) => {
-    if (e.key === "Enter") { $("send-task").click(); $("ask").value = ""; }
-  });
   $("global-stop").onclick = stopAll;
   $("remote-stop").onclick = stopAll;
   $("clear-log").onclick = () => $("task-log").textContent = "";
@@ -1165,7 +1238,7 @@ function init() {
 
   bindSettings();
   bindLive();
-  bindPTT();
+  bindControl();
 
   renderMode();
   renderHistory();
@@ -1173,6 +1246,6 @@ function init() {
   autoSetup();
   refreshStatus();
   setInterval(refreshStatus, 6000);
-  if (!localStorage.getItem(LS_ONBOARDED)) { openModels(); localStorage.setItem(LS_ONBOARDED,"1"); }
+
 }
 init();

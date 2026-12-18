@@ -1,5 +1,5 @@
 from pathlib import Path
-import sys, shutil, zipfile
+import sys, shutil, zipfile, subprocess, os
 base=Path(sys.base_prefix)
 root=Path("Freefall")
 py=root/"brain/python"
@@ -16,8 +16,13 @@ with zipfile.ZipFile(py/"python311.zip","w",zipfile.ZIP_DEFLATED) as z:
 shutil.copytree("brainlib",py/"Lib/site-packages",dirs_exist_ok=True)
 (root/"bin").mkdir(exist_ok=True)
 shutil.copy("../target/release/freefall-windows.exe",root/"bin")
+shutil.copy("../target/release/nimbus-screen.exe",root/"bin")
+net=Path(os.environ["WINDIR"])/"Microsoft.NET"
+speech=next((net/"assembly/GAC_MSIL/System.Speech").rglob("System.Speech.dll"))
+subprocess.run([str(net/"Framework64/v4.0.30319/csc.exe"),"/nologo","/target:exe",
+                "/out:"+str(root/"bin/NimbusVoice.exe"),"/reference:"+str(speech),"NimbusVoice.cs"],check=True)
 shutil.copytree("shell/src-tauri/agent",root/"agent",dirs_exist_ok=True)
-for name in ("muse_agent.py","relay_agent.py","e2e.py"):
+for name in ("muse_agent.py","relay_agent.py","e2e.py","live_local.py"):
  shutil.copy("remote/"+name,root/"agent")
  shutil.copy("remote/"+name,"shell/src-tauri/agent")
 shutil.copy("shell/src-tauri/target/release/freefall-windows-shell.exe",root/"Nimbus.exe")

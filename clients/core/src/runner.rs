@@ -328,6 +328,20 @@ pub fn run_with_output(
     // Exit: let go of anything the agent still holds (the Drop does it too,
     // for error paths; this one reports what was released).
     let released = c.release_input();
+    if let Ok(nonce) = std::env::var("FREEFALL_PILL_NONCE") {
+        let mut executed = 0;
+        let mut previewed = 0;
+        for r in &c.results {
+            if !r.ok { continue; }
+            let via = r.observed.as_ref().and_then(|v| v.get("via")).and_then(|v| v.as_str());
+            match via {
+                Some("dry-run") => previewed += 1,
+                None | Some("noop" | "overlay") => (),
+                _ => executed += 1,
+            }
+        }
+        output(format!("{nonce}result {executed} {previewed}"));
+    }
     for r in &c.results {
         output(format!(
             "{} ok={} {}",

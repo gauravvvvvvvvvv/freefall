@@ -2,15 +2,19 @@
 
 This is an unsigned portable preview. Extract the whole Windows ZIP and open Nimbus.exe. Keep the agent, brain and bin folders beside it. The existing Freefall configuration and profile are shared. The shell leaves an existing config file alone at startup. Nimbus remembers the selected model in the Windows user profile. API keys and ChatGPT credentials live in Windows Credential Manager.
 
+## Floating control
+
+Click the microphone and choose Start Live. The compact bar shows recognition, the screen badge previews the latest local frame, and the black square ends control. The cloud opens settings. Voice uses local Windows speech recognition. Capture runs locally at up to two frames per second. Supported web searches and app launches use Windows directly. Other requests use the selected assistant with fresh task frames. The control grant lasts up to 30 minutes. Sensitive requests and remote actions still require approval.
+
 ## Choose an assistant
 
-Select Models on the home screen. Choose Muse for chat pairing, ChatGPT for browser sign-in, or Other for an API key, a local server or a demo. An account connection selects a model automatically. Change model is optional. A ChatGPT sign-in uses the public OpenAI Responses API. OpenAI API keys use separate API billing.
+Click the cloud under the floating pill, then Models & Muse. Choose Muse for chat pairing, ChatGPT for browser sign-in, or Other for an API key, a local server or a demo. An account connection selects a model automatically. Change model is optional. A ChatGPT sign-in uses the public OpenAI Responses API. OpenAI API keys use separate API billing.
 
 The Windows app owns its helper processes. The planner binds an exclusive loopback port selected by Windows. Nimbus checks the starting helper’s process ID before using the port for the UI, planner and relay. An older Freefall listener on 8795 can no longer intercept these requests. A request should bring Nimbus forward and request a notification once. Notifications can be suppressed by Windows settings. Only approve requests you initiated. If an old preview was left running, exit it before opening this version.
 
 ## Pairing
 
-Open Models and select Muse. If another assistant is active, select Use Muse. Give only Muse the fresh code and the matching Muse.pyz. The archive runs on an existing Python 3.11+ interpreter without pip. It includes the WebSocket client. The older console cannot authenticate this protocol.
+Open Models & Muse and select Muse. If another assistant is active, select Use Muse. Give only Muse the fresh code and the matching Muse.pyz. The archive runs on an existing Python 3.11+ interpreter without pip. It includes the WebSocket client. The older console cannot authenticate this protocol.
 
 On the Muse VM, run these in order, substituting the displayed code. Keep the saved session file private. Only the owner should answer the Windows approval pill.
 

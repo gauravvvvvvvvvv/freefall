@@ -518,6 +518,31 @@ fn attention(app: tauri::AppHandle, pairing: bool) {
               else {"An action needs your approval in Nimbus."}).show();
 }
 
+#[tauri::command]
+fn pill_size(window: tauri::WebviewWindow, height: u32, sheet: bool) -> Result<(), String> {
+    let width = if sheet {444.0} else {382.0};
+    let scale = window.scale_factor().map_err(|e|e.to_string())?;
+    let pos = window.outer_position().map_err(|e|e.to_string())?;
+    let old = window.outer_size().map_err(|e|e.to_string())?;
+    let mut left = pos.x + (old.width as i32 - (width * scale) as i32)/2;
+    let mut top = pos.y;
+    let mut h = height.clamp(110,760) as f64;
+    if let Ok(Some(mon)) = window.current_monitor() {
+        let a = mon.work_area();
+        h = h.min(a.size.height as f64/scale - 16.0);
+        left = left.clamp(a.position.x, (a.position.x + a.size.width as i32 - (width*scale) as i32).max(a.position.x));
+        top = top.clamp(a.position.y, (a.position.y + a.size.height as i32 - (h*scale) as i32).max(a.position.y));
+    }
+    window.set_size(tauri::LogicalSize::new(width,h)).map_err(|e|e.to_string())?;
+    window.set_position(tauri::PhysicalPosition::new(left,top)).map_err(|e|e.to_string())
+}
+
+#[tauri::command]
+fn drag_pill(window: tauri::WebviewWindow) { let _ = window.start_dragging(); }
+
+#[tauri::command]
+fn quit_nimbus(app: tauri::AppHandle) { app.exit(0); }
+
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _, _| {
@@ -544,7 +569,7 @@ fn main() {
             brain_stop,
             relay_start,
             relay_stop,
-            planner_url, model_action, pairing_decide,
+            pill_size, drag_pill, quit_nimbus, planner_url, model_action, pairing_decide,
             pairing_pending,
             doctor_run,
             store_key,
@@ -560,12 +585,20 @@ fn main() {
                 "muse".into(),
                 "http://127.0.0.1:8795/v1".into(),
             );
+            if let Some(w) = app.get_webview_window("main") {
+                if let Some(mon) = w.primary_monitor()? {
+                    let area = mon.work_area();
+                    let x = area.position.x + (area.size.width as i32 - w.outer_size()?.width as i32)/2;
+                    w.set_position(tauri::PhysicalPosition::new(x, area.position.y + 12))?;
+                }
+                w.show()?;
+            }
             // WebView timers may be suspended when minimized. Wake the owner from native code.
             let handle = app.handle().clone();
             std::thread::spawn(move || {
                 let mut last = String::new();
                 loop {
-                    std::thread::sleep(Duration::from_millis(500));
+                    std::thread::sleep(Duration::from_millis(250));
                     let Ok(body) = pairing_pending() else { continue; };
                     let Ok(data) = serde_json::from_str::<serde_json::Value>(&body) else {continue;};
                     if let Some(id) = data["pending"]["id"].as_str() {

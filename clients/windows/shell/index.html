@@ -8,6 +8,34 @@
 <link rel="stylesheet" href="/src/nimbus.css">
 </head>
 <body>
+<main id="control" aria-label="Nimbus voice control">
+  <div id="capsule">
+    <span id="handle" title="Drag to move"></span>
+    <input id="command" type="text" aria-label="Control computer" placeholder="Control computer" autocomplete="off" spellcheck="false">
+    <button id="microphone" title="Start live voice and screen control" aria-label="Start live voice and screen control">
+      <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 11a7 7 0 0 0 14 0m-7 7v4"/><path id="muteline" d="M3 3l18 18"/></svg>
+    </button>
+    <button id="end-control" title="Stop and end session (Esc twice)" aria-label="Stop and end session"><span></span></button>
+  </div>
+  <button id="cloud-button" aria-label="Nimbus menu" title="Nimbus menu · Models, screen, and history">
+    <svg width="45" height="44" viewBox="0 0 48 48"><defs>
+      <linearGradient id="glow" x2="0" y2="1"><stop stop-color="#a6eeff"/><stop offset=".47" stop-color="#75bfff"/><stop offset="1" stop-color="#c1cfdf"/></linearGradient>
+    </defs><path fill="url(#glow)" stroke="#fff9" d="M24 3q6 0 9 6 7-1 8 8 8 7 0 14 0 9-9 9-8 9-16 0-9 0-9-9-8-7 0-14Q8 8 15 9q3-6 9-6Z"/></svg>
+    <span id="meter"><i></i><i></i><i></i><i></i><i></i></span>
+  </button>
+  <button id="screen-state" hidden title="Show local screen preview">Screen live</button>
+  <div id="turn-message" hidden role="status"></div>
+  <section class="float-card" id="live-consent" hidden>
+    <h2>Start live control?</h2><p id="live-notice"></p>
+    <p>Allow routine clicks and typing for up to 30 minutes. Sensitive actions still ask. Press Esc twice to end.</p>
+    <div><button id="consent-no">Cancel</button><button id="consent-yes">Start Live</button></div>
+  </section>
+  <section class="float-card" id="quick-menu" hidden>
+    <button id="menu-model">Models &amp; Muse</button><button id="menu-history">Recent tasks</button>
+    <button id="menu-settings">Settings</button><button id="menu-quit">Quit Nimbus</button>
+  </section>
+  <section id="preview-panel" class="float-card" hidden><img id="frame-local" alt="Live screen preview on this PC"><button id="hide-preview">Hide preview</button></section>
+</main>
 <div id="app">
 
   <!-- ============ Popover (mirrors macOS PopoverView, width 360-420) ============ -->
@@ -68,25 +96,10 @@
     </div>
     <p id="live-disclosure" class="fineprint hidden"></p>
 
-    <div id="mode-picker" class="segments" role="radiogroup" aria-label="Mode">
-      <button data-mode="dry-run">Dry-run</button>
-      <button data-mode="background">Background</button>
-      <button data-mode="drive">Drive</button>
-      <button data-mode="guide">Guide</button>
-    </div>
-    <p id="mode-help" class="mode-note"></p>
-    <label id="drive-consent-row" class="consent hidden">
-      <input type="checkbox" id="drive-consent">
-      <span>I allow Drive mode: Nimbus uses my real mouse and keyboard. Moving the mouse or typing takes over. Esc twice stops everything.</span>
-    </label>
     <div class="scope-row">
       <label class="radio-pill"><input type="radio" name="scope" value="whole" checked> Whole screen</label>
       <label class="radio-pill"><input type="radio" name="scope" value="private"> Private: one app</label>
       <span id="scope-badge" class="hidden"></span>
-    </div>
-    <div id="private-row" class="hidden">
-      <input id="private-app" class="text-field" placeholder="App name, e.g. notepad" autocomplete="off" aria-label="App to share">
-      <p class="fineprint">Only that app's windows are captured and acted on.</p>
     </div>
     <button id="send-task" class="hidden" aria-hidden="true" tabindex="-1">Send</button>
 
@@ -126,7 +139,7 @@
   <!-- ============ History ============ -->
   <section id="view-history" class="view sheet">
     <header class="sheet-head">
-      <button class="link-btn" data-goto="popover">&lsaquo; Nimbus</button>
+      <button class="link-btn" data-goto="popover">&lsaquo; Back to control</button>
       <span class="sheet-title">History</span><span class="spacer"></span>
       <button id="history-clear" class="link-btn">Clear</button>
     </header>
@@ -136,7 +149,7 @@
   <!-- ============ Settings (mac panes: General Voice Models Safety Shortcuts Privacy About + Remote/Doctor) ============ -->
   <section id="view-settings" class="view sheet">
     <header class="sheet-head">
-      <button class="link-btn" data-goto="popover">&lsaquo; Nimbus</button>
+      <button class="link-btn" data-goto="popover">&lsaquo; Back to control</button>
       <span class="sheet-title" id="settings-title">Settings</span><span class="spacer"></span>
       <span id="settings-saved" class="muted small"></span>
     </header>
@@ -304,8 +317,7 @@
         </div>
         <label class="check-row"><span>Quitting an app or closing a window/tab<span class="row-sub">Always asks. Countdown 30 s; no answer means no.</span></span>
           <span class="switch small"><input type="checkbox" id="confirm-quit" checked disabled><span class="track"></span></span></label>
-        <label class="check-row"><span>Allow Drive mode<span class="row-sub">Drive uses your real mouse and keyboard. Press Esc twice to stop.</span></span>
-          <span class="switch small"><input type="checkbox" id="set-drive-allowed"><span class="track"></span></span></label>
+        <p class="fineprint">Start Live grants local control for 30 minutes. Sensitive actions and remote control still require approval.</p>
         <label class="check-row"><span>Pointer tolerance</span>
           <select id="set-pointer" class="mini-select"><option value="normal">Normal</option><option value="assistive">Assistive</option></select></label>
         <div class="row"><button id="preview-confirm" class="secondary-btn">Preview confirmation pill</button></div>
@@ -324,7 +336,11 @@
       </div>
     </div>
 
-    <div class="pane" data-pane-body="privacy">
+    <div class="pane" data-pane-body="privacy">    <div id="private-row" class="hidden">
+      <input id="private-app" class="text-field" placeholder="App name, e.g. notepad" autocomplete="off" aria-label="App to share">
+      <p class="fineprint">Only that app's windows are captured and acted on.</p>
+    </div>
+
       <h3 class="form-head">What leaves this PC</h3>
       <div class="form-card">
         <label class="check-row"><span>Share</span>
