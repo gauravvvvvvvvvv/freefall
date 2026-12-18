@@ -445,7 +445,17 @@ impl<T: Transport> Client<T> {
                 self.run_queue()?;
             }
             BrainEvent::ConfirmRequest(r) => {
-                let approved = self.cfg.confirm == ConfirmPolicy::Approve && !self.stopped;
+                let approved = !self.stopped && match std::env::var("FREEFALL_PILL_NONCE") {
+                    Ok(nonce) if !nonce.is_empty() => {
+                        use std::io::Write;
+                        let question = serde_json::json!({"summary": r.summary, "seconds": r.countdown_s});
+                        println!("{nonce}{question}");
+                        let _ = std::io::stdout().flush();
+                        let mut answer = String::new();
+                        std::io::stdin().read_line(&mut answer).is_ok() && answer.trim() == "yes"
+                    }
+                    _ => self.cfg.confirm == ConfirmPolicy::Approve,
+                };
                 self.log.push(format!("confirm {:?}: {}", approved, r.summary));
                 self.send(
                     ev::CONFIRM_REPLY,

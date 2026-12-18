@@ -24,14 +24,15 @@ Env knobs (tests use small values):
   RELAY_AGENT_RATE        agent msgs per minute (1200)
   RELAY_MAX_ROOMS         room cap (1000)
 """
-import asyncio, json, os, re, secrets, sys, time
+import asyncio, hashlib, hmac, json, os, re, secrets, sys, time
 from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
 
 KNOWN_SCOPES = {"observe", "dry-run", "guide", "background", "drive", "planner"}
 # Console message type -> scope it needs. stop/ping/leave need none:
 # stopping must always work, even on an expired-scope session.
-CONSOLE_SCOPE = {"observe": "observe", "planner_reply": "planner"}
+CONSOLE_SCOPE = {"observe": "observe", "status": "observe",
+                 "planner_reply": "planner"}
 PAIRING_TIMEOUT = float(os.environ.get("RELAY_PAIRING_TIMEOUT", "60"))
 MAX_TTL = int(os.environ.get("RELAY_MAX_TTL", "28800"))
 DEFAULT_TTL = int(os.environ.get("RELAY_DEFAULT_TTL", "1800"))
@@ -41,6 +42,16 @@ CONSOLE_RATE = float(os.environ.get("RELAY_CONSOLE_RATE", "120"))   # per min
 AGENT_RATE = float(os.environ.get("RELAY_AGENT_RATE", "1200"))      # per min
 MAX_ROOMS = int(os.environ.get("RELAY_MAX_ROOMS", "1000"))
 CODE_RE = re.compile(r"^[A-Za-z0-9_-]{8,128}$")
+LOGIN_TTL = int(os.environ.get("RELAY_LOGIN_TTL", "600"))  # code life
+LOGIN_MAX_ATTEMPTS = 5
+
+
+def sha256_hex(text):
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def normalize_login_code(code):
+    return re.sub(r"[^A-Za-z0-9]", "", code or "").upper()
 
 
 class RateLimiter:
@@ -72,6 +83,12 @@ class Room:
         self.agent_meta = {}
         self.pending = None          # dict: ws, request_id, meta, task
         self.session = None          # dict: ws, session_id, scopes, expires_at, task
+        # Sign in with Muse: single-use login code (hash only) and the
+        # scoped session token it mints (hash only). Room name is
+        # sha256(normalized login code), so the code locates the room
+        # without the relay ever storing it.
+        self.login = None            # {hash, expires_at, consumed, attempts, task}
+        self.token = None            # {hash, scopes, expires_at, session_id}
         self.lock = asyncio.Lock()
 
 
@@ -111,6 +128,7 @@ async def expire_session(room, session_id):
             return
         console = room.session["ws"]
         room.session = None
+        room.token = None  # token dies with its session TTL
     await send(console, {"type": "session_expired", "session_id": session_id})
     if room.agent:
         await send(room.agent, {"type": "session_expired",
@@ -118,10 +136,14 @@ async def expire_session(room, session_id):
     await close_quietly(console, 1000, "session expired")
 
 
-async def end_session(room, event, reason=""):
-    """Revoke/leave/agent-gone: notify both sides, close the console."""
+async def end_session(room, event, reason="", clear_token=True):
+    """Revoke/leave/agent-gone: notify both sides, close the console.
+    Token is cleared except on plain console disconnect / agent offline,
+    where Muse may resume with the token until its TTL."""
     async with room.lock:
         session, room.session = room.session, None
+        if clear_token:
+            room.token = None
     if not session:
         return
     session["task"].cancel()
@@ -163,6 +185,7 @@ async def forward_pairing_request(room):
         "pubkey": p["meta"].get("pubkey"),
         "fingerprint": p["meta"].get("fingerprint"),
         "expires_in": PAIRING_TIMEOUT,
+        "kind": p.get("kind", "pairing"),
     })
 
 
@@ -178,8 +201,19 @@ async def handle_decision(room, msg):
         console = pending["ws"]
         if not msg.get("approve"):
             session = None
+            if pending.get("kind") == "login" and room.login:
+                room.login["consumed"] = True  # owner said no: burn code
+                room.login["task"].cancel()
         else:
             # Agent cannot grant more than the console asked for.
+            if pending.get("kind") == "login" and room.login and \
+                    time.time() >= room.login["expires_at"]:
+                room.login["consumed"] = True
+                await send(console, {"type": "pairing_denied",
+                                     "request_id": pending["request_id"],
+                                     "reason": "login_code_expired"})
+                await close_quietly(console, 1000, "login code expired")
+                return
             scopes = clean_scopes(msg.get("scopes")) & pending["requested_scopes"]
             ttl = msg.get("ttl_seconds") or DEFAULT_TTL
             ttl = max(1, min(int(ttl), MAX_TTL))
@@ -191,6 +225,18 @@ async def handle_decision(room, msg):
                 "ttl_seconds": ttl,
             }
             room.session = session
+            if pending.get("kind") == "login":
+                # Consume the code (single-use) and mint the token.
+                # Only its hash is kept; plaintext goes to Muse once.
+                if room.login:
+                    room.login["consumed"] = True
+                    room.login["task"].cancel()
+                token = secrets.token_urlsafe(32)
+                room.token = {"hash": sha256_hex(token),
+                              "scopes": scopes,
+                              "expires_at": session["expires_at"],
+                              "session_id": session["session_id"]}
+                session["token"] = token
     if session is None:
         await send(console, {"type": "pairing_denied",
                              "request_id": pending["request_id"],
@@ -203,10 +249,49 @@ async def handle_decision(room, msg):
             "scopes": sorted(session["scopes"]),
             "expires_at": session["expires_at"],
             "ttl_seconds": session["ttl_seconds"]}
-    await send(console, {"type": "paired", **base,
-                         "agent_pubkey": msg.get("agent_pubkey"),
-                         "agent_fingerprint": msg.get("agent_fingerprint")})
-    await send(room.agent, {"type": "session_started", **base})
+    paired = {"type": "paired", **base,
+              "agent_pubkey": msg.get("agent_pubkey"),
+              "agent_fingerprint": msg.get("agent_fingerprint")}
+    if session.get("token"):
+        paired.update(session_token=session.pop("token"),
+                      token_expires_at=session["expires_at"],
+                      room=room.code)
+    await send(console, paired)
+    await send(room.agent, {"type": "session_started", **base,
+                            "via": pending.get("kind", "pairing")})
+
+
+async def login_code_expired(room, login_hash):
+    try:
+        await asyncio.sleep(max(0.0, room.login["expires_at"] - time.time()))
+    except asyncio.CancelledError:
+        return
+    async with room.lock:
+        if not room.login or room.login["hash"] != login_hash or \
+                room.login["consumed"]:
+            return
+        room.login["consumed"] = True
+    if room.agent:
+        await send(room.agent, {"type": "login_code_expired"})
+
+
+async def register_login_code(room, hello):
+    """Agent registers sha256(login code); relay never sees the code."""
+    h = hello.get("login_code_hash") or ""
+    if not re.fullmatch(r"[0-9a-f]{64}", h):
+        return False
+    ttl = hello.get("login_expires_in") or LOGIN_TTL
+    ttl = max(30, min(int(ttl), 900))
+    async with room.lock:
+        if room.session is not None:
+            return False
+        if room.login:
+            room.login["task"].cancel()
+        room.login = {"hash": h, "expires_at": time.time() + ttl,
+                      "consumed": False, "attempts": 0, "task": None}
+        room.login["task"] = asyncio.create_task(
+            login_code_expired(room, h))
+    return True
 
 
 def console_msg_allowed(room, ws, msg):
@@ -262,10 +347,73 @@ async def handler(ws):
             await send(ws, {"type": "joined", "role": role,
                             "pairing_timeout": PAIRING_TIMEOUT,
                             "max_ttl": MAX_TTL})
+            if hello.get("login_code_hash"):
+                ok = await register_login_code(room, hello)
+                await send(ws, {"type": "login_code_registered", "ok": ok,
+                                "expires_at": room.login["expires_at"]
+                                if ok and room.login else None})
             await forward_pairing_request(room)  # console may be waiting
+        elif hello.get("session_token"):
+            # Resume with the token minted at sign-in. No code, no pill:
+            # consent was given when the token was issued.
+            tok = room.token
+            if not tok or time.time() >= tok["expires_at"] or not \
+                    hmac.compare_digest(sha256_hex(hello["session_token"]),
+                                        tok["hash"]):
+                await send(ws, {"type": "error", "error": "token_invalid"})
+                await close_quietly(ws, 1008, "token invalid")
+                return
+            async with room.lock:
+                if room.session is not None:
+                    await send(ws, {"type": "error",
+                                    "error": "console_already_active"})
+                    await close_quietly(ws, 1000, "console already active")
+                    return
+                session = {"ws": ws, "session_id": tok["session_id"],
+                           "scopes": set(tok["scopes"]),
+                           "expires_at": tok["expires_at"],
+                           "ttl_seconds": int(tok["expires_at"] - time.time())}
+                room.session = session
+            session["task"] = asyncio.create_task(
+                expire_session(room, session["session_id"]))
+            base = {"session_id": session["session_id"],
+                    "scopes": sorted(session["scopes"]),
+                    "expires_at": session["expires_at"],
+                    "ttl_seconds": session["ttl_seconds"]}
+            await send(ws, {"type": "paired", "resumed": True,
+                            "room": room.code, **base})
+            if room.agent:
+                await send(room.agent, {"type": "session_started",
+                                        "via": "token", **base})
         else:
             requested = clean_scopes(hello.get("requested_scopes")) or \
                 {"observe", "dry-run", "guide", "planner"}
+            kind = "pairing"
+            if hello.get("login_code"):
+                kind = "login"
+                given = sha256_hex(normalize_login_code(hello["login_code"]))
+                login = room.login
+                err = None
+                if not login:
+                    # Wrong code lands in an empty room (room = code
+                    # hash); same error as a typo, no oracle.
+                    err = "login_code_invalid"
+                elif login["consumed"]:
+                    err = "login_code_consumed"
+                elif time.time() >= login["expires_at"]:
+                    err = "login_code_expired"
+                elif not hmac.compare_digest(given, login["hash"]):
+                    login["attempts"] += 1
+                    if login["attempts"] >= LOGIN_MAX_ATTEMPTS:
+                        login["consumed"] = True
+                        if room.agent:
+                            await send(room.agent,
+                                       {"type": "login_code_burned"})
+                    err = "login_code_invalid"
+                if err:
+                    await send(ws, {"type": "error", "error": err})
+                    await close_quietly(ws, 1008, err)
+                    return
             async with room.lock:
                 if room.session is not None:
                     await send(ws, {"type": "error",
@@ -279,6 +427,7 @@ async def handler(ws):
                     return
                 request_id = secrets.token_hex(8)
                 room.pending = {"ws": ws, "request_id": request_id,
+                                "kind": kind,
                                 "meta": hello, "requested_scopes": requested,
                                 "task": asyncio.create_task(
                                     pairing_timeout(room, request_id))}
@@ -313,6 +462,12 @@ async def handler(ws):
                 t = msg.get("type")
                 if t == "pairing_decision":
                     await handle_decision(room, msg)
+                elif t == "login_code_register":
+                    ok = await register_login_code(room, msg)
+                    await send(ws, {"type": "login_code_registered",
+                                    "ok": ok,
+                                    "expires_at": room.login["expires_at"]
+                                    if ok and room.login else None})
                 elif t == "revoke_session":
                     await end_session(room, "session_revoked",
                                       msg.get("reason", "revoked by agent"))
@@ -329,7 +484,12 @@ async def handler(ws):
                         await send(session["ws"], msg)
             else:
                 if msg.get("type") == "leave":
-                    await end_session(room, "session_revoked", "console left")
+                    await end_session(room, "session_revoked", "console left",
+                                      clear_token=False)
+                    return
+                if msg.get("type") == "revoke_token":
+                    await end_session(room, "session_revoked",
+                                      "token revoked by console")
                     return
                 if msg.get("type") == "ping":
                     await send(ws, {"type": "pong"})
@@ -355,8 +515,10 @@ async def handler(ws):
         if room is not None:
             if role == "agent" and room.agent is ws:
                 room.agent = None
-                # Session dies with the agent; console must re-pair.
-                await end_session(room, "session_revoked", "agent offline")
+                # Session socket dies with the agent; token survives
+                # until TTL so Muse can resume when agent returns.
+                await end_session(room, "session_revoked", "agent offline",
+                                  clear_token=False)
                 async with room.lock:
                     pending, room.pending = room.pending, None
                 if pending:
@@ -373,9 +535,13 @@ async def handler(ws):
                         room.session["ws"] is ws else None
                 if session:
                     await end_session(room, "session_revoked",
-                                      "console disconnected")
+                                      "console disconnected",
+                                      clear_token=False)
             if room.agent is None and room.pending is None and \
-                    room.session is None:
+                    room.session is None and not (
+                        room.token and time.time() < room.token["expires_at"]):
+                if room.login:
+                    room.login["task"].cancel()
                 rooms.pop(code, None)
 
 

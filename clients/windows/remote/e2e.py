@@ -245,3 +245,13 @@ class Channel:
                    self._aad(self.recv_dir, seq))
         self.recv_seq = seq
         return json.loads(pt)
+
+
+def login_keys(code):
+    normalized = "".join(c for c in code.upper() if c.isascii() and c.isalnum())
+    seed = normalized.encode()
+    # The relay sees only the locator. Bind the separate secret to both
+    # fresh ephemeral keys via the existing channel transcript.
+    locator = hmac.digest(seed, b"freefall locator v2", "sha256").hex().upper()
+    secret = hmac.digest(seed, b"freefall channel v2", "sha256").hex()
+    return locator, secret
