@@ -291,7 +291,7 @@ class RelayAgent:
         if t == "task":
             code, resp = await asyncio.to_thread(http, "/muse/task", {
                 "text": m.get("text", ""), "mode": m.get("mode", "dry-run"),
-                "private": m.get("private")}, 35)
+                "private": m.get("private"), "remote": True}, 35)
             await self.send({"type": "task_ack", "ok": code == 200,
                              "http": code, **resp})
             asyncio.create_task(self.stream_status())

@@ -14,6 +14,8 @@ Acting modes need FREEFALL_ALLOWED_MODES to include them (default
 observe,dry-run,guide) and the first task asks in this terminal.
 Audit log: freefall-audit.jsonl next to this file.
 """
+import hashlib, webbrowser
+from pathlib import Path
 import importlib.util, json, os, queue, re, subprocess, sys, threading, time, uuid
 from urllib.parse import urlsplit
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -470,10 +472,10 @@ def _load_sibling(name, *relpaths):
     return None
 
 
-_login_mod = _load_sibling("login", "login.py", "../providers/login.py",
+_login_mod = _load_sibling("login", "login.py", "../shell/src-tauri/agent/login.py", "../providers/login.py",
                            "../../providers/login.py")
 _providers_mod = _load_sibling(
-    "providers", "providers.py", "../providers/providers.py",
+    "providers", "providers.py", "../shell/src-tauri/agent/providers.py", "../providers/providers.py",
     "../../providers/providers.py")
 _login_state = {"chatgpt": None, "claude": None}   # in-flight logins
 _cred_mem = {}  # non-Windows fallback only
@@ -481,7 +483,19 @@ _cred_mem = {}  # non-Windows fallback only
 
 def _cred_store(provider, cred):
     if _providers_mod is not None and sys.platform == "win32":
-        _providers_mod.store_key(f"{provider}-login", cred.to_json())
+        # Windows generic credential blobs are limited to 2560 bytes.
+        raw = cred.to_json()
+        parts = [raw[i:i+1100] for i in range(0, len(raw), 1100)]
+        name = provider + "-login"
+        old = _providers_mod.load_key(name) or ""
+        slot = "b" if old.startswith("chunks:a:") else "a"
+        for i, part in enumerate(parts):
+            _providers_mod.store_key(f"{provider}-{slot}-{i}-login", part)
+        _providers_mod.store_key(name, f"chunks:{slot}:{len(parts)}")
+        if old.startswith("chunks:"):
+            _, previous, count = old.split(":")
+            for i in range(int(count)):
+                _providers_mod.delete_key(f"{provider}-{previous}-{i}-login")
     else:
         _cred_mem[provider] = cred.to_json()
 
@@ -490,6 +504,10 @@ def _cred_load(provider):
     raw = None
     if _providers_mod is not None and sys.platform == "win32":
         raw = _providers_mod.load_key(f"{provider}-login")
+        if raw and raw.startswith("chunks:"):
+            _, slot, count = raw.split(":")
+            raw = "".join(_providers_mod.load_key(f"{provider}-{slot}-{i}-login") or ""
+                          for i in range(int(count)))
     else:
         raw = _cred_mem.get(provider)
     if not raw or _login_mod is None:
@@ -524,6 +542,105 @@ requests = queue.Queue()      # planner requests waiting for Muse
 replies = {}                  # id -> queue of reply text
 state = {"proc": None, "approved": False, "last_log": [], "pending": None, "decided": False}
 lock = threading.Lock()
+
+PROFILE = Path.home() / ".freefall" / "planner.json"
+MODEL_LOCK = threading.RLock()
+DEFAULT = {"provider":"muse", "model":"muse", "baseUrl":""}
+HOSTED = {"openai", "anthropic", "gemini", "deepseek", "openrouter"}
+
+
+def profile():
+    if not PROFILE.exists():
+        return DEFAULT.copy()
+    return json.loads(PROFILE.read_text(encoding="utf8"))
+
+
+def save_profile(data):
+    PROFILE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = PROFILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data), encoding="utf8")
+    tmp.replace(PROFILE)
+    return data
+
+
+def model_action(m):
+    action = m.get("action")
+    if action == "current":
+        return profile()
+    provider = m["provider"]
+    if provider in ("muse", "demo"):
+        return save_profile(dict(DEFAULT, provider=provider, model="muse" if provider=="muse" else "fake"))
+    if provider not in HOSTED | {"chatgpt", "local", "custom", "claude"}:
+        raise ValueError("Choose a supported service.")
+    base = ""
+    vendor = provider
+    key = m.get("key","").strip()
+    if provider in ("local", "custom"):
+        vendor = "openai-compatible"
+        base = _providers_mod.check_base_url(vendor, m["baseUrl"].strip().rstrip("/"))
+        if provider == "local" and urlsplit(base).hostname not in ("localhost","127.0.0.1","::1"):
+            raise ValueError("Use a server on this computer.")
+    target = provider if not base else hashlib.sha256(base.encode()).hexdigest()+"-login"
+    if provider in ("chatgpt", "claude"):
+        cred = refresh_credential(provider)
+        if not cred:
+            raise ValueError("Sign in first.")
+        if provider == "chatgpt":
+            data = _login_mod._get_json(_login_mod.CHATGPT_MODELS_URL, {"Authorization":"Bearer "+cred.access_token})
+            choices = [{"id":x["slug"], "name":x.get("display_name") or x["slug"]}
+                       for x in data.get("models",[]) if x.get("visibility")=="list" and x.get("slug")]
+        else:
+            choices = [{"id":cred.model, "name":cred.model}]
+    else:
+        key = key or _providers_mod.load_key(target)
+        if provider in HOSTED and not key:
+            raise ValueError("Enter your API key to connect.")
+        choices = _providers_mod.fetch_models(vendor, base or None, key)
+        if provider == "openai":
+            choices = [x for x in choices if re.match(r"^(gpt-[456]|o[34])", x["id"])
+                       and not re.search("audio|realtime|transcribe|tts|search|image|codex|deep-research", x["id"])]
+            choices.sort(key=lambda x: x["id"] != "gpt-4.1-mini")
+    if not choices:
+        raise ValueError("No screen models found. Check your account or server.")
+    model = m.get("model") or choices[0]["id"]
+    if model not in {x["id"] for x in choices}:
+        raise ValueError("That model is unavailable. Choose another.")
+    if action == "list":
+        return {"choices": choices}
+    if action != "save":
+        raise ValueError("Unknown action.")
+    if key and provider not in ("chatgpt","claude"):
+        _providers_mod.store_key(target,key)
+    return save_profile({"provider":provider, "model":model, "baseUrl":base})
+
+
+def planner_env(selected):
+    provider, model = selected["provider"], selected["model"]
+    if provider == "demo":
+        return {"FREEFALL_PROVIDER":"fake", "FREEFALL_DECIDER":"local"}
+    vendor = {"chatgpt":"openai","claude":"anthropic","local":"openai-compatible",
+              "custom":"openai-compatible","muse":"openai-compatible"}.get(provider,provider)
+    service = _providers_mod.get_provider(vendor)
+    base = selected["baseUrl"] or service.default_base_url
+    if provider == "muse":
+        base = f"http://127.0.0.1:{PORT}/v1"
+        key = ""
+    elif provider in ("chatgpt","claude"):
+        cred = refresh_credential(provider)
+        if not cred:
+            raise ValueError("Sign in again.")
+        key = cred.access_token
+    else:
+        target = provider if not selected["baseUrl"] else hashlib.sha256(base.encode()).hexdigest()+"-login"
+        key = _providers_mod.load_key(target) or ""
+        if provider in HOSTED and not key:
+            raise ValueError("Reconnect your model in Settings.")
+    env = {"FREEFALL_PROVIDER":vendor+":"+model, "FREEFALL_DECIDER":"local",
+           "FREEFALL_"+vendor.upper().replace("-","_")+"_BASE_URL":base}
+    if service.key_envs:
+        env[service.key_envs[0]] = key
+    return env
+
 
 def audit(event, **kw):
     os.makedirs(os.path.dirname(AUDIT), exist_ok=True)
@@ -772,6 +889,20 @@ class H(BaseHTTPRequestHandler):
                     state["approved"] = answer
                 state.update(pending=None, decided=True, answer=answer, decision_id=m["id"])
             return self.send_json({"ok": True, "approved": answer})
+        if self.route == "/muse/model":
+            m = self.body()
+            if not OWNER or m.get("owner") != OWNER:
+                return self.send_json({"error":"owner_only"},403)
+            if m.get("action") == "task":
+                return self.task(m)
+            try:
+                with MODEL_LOCK:
+                    result = model_action(m)
+                return self.send_json(result)
+            except (ValueError, _providers_mod.ProviderError, _login_mod.LoginError) as exc:
+                return self.send_json({"error":str(exc)},400)
+            except Exception:
+                return self.send_json({"error":"Could not connect. Check your account and network."},400)
         if self.route.startswith("/muse/login/"):
             return self.login_route(self.body())
         if self.route == "/muse/task":
@@ -802,7 +933,15 @@ class H(BaseHTTPRequestHandler):
         try:
             if self.route == "/muse/login/chatgpt/start":
                 saved = _cred_load("chatgpt")
-                login = _login_mod.ChatGPTLogin.start(saved)
+                host = PROFILE.with_name("chatgpt-host")
+                host.parent.mkdir(parents=True, exist_ok=True)
+                if not host.exists():
+                    host.write_text(saved.host_id if saved else str(uuid.uuid4()))
+                saved = saved or _login_mod.Credential("chatgpt","",host_id=host.read_text())
+                login = _login_mod.ChatGPTLogin.start(saved, agent_name="Nimbus")
+                if not webbrowser.open(login.auth_url):
+                    login._server.server_close()
+                    raise ValueError("Could not open the default browser.")
                 _login_state["chatgpt"] = login
                 audit("login_start", provider="chatgpt")
                 return self.send_json({"ok": True,
@@ -889,6 +1028,16 @@ class H(BaseHTTPRequestHandler):
 
     def task(self, m):
         mode = m.get("mode", "dry-run")
+        try:
+            with MODEL_LOCK:
+                selected = profile()
+                if selected["provider"] == "demo" and mode != "dry-run":
+                    return self.send_json({"error":"Demo only supports dry runs."},403)
+                if m.get("remote") and selected["provider"] != "muse":
+                    return self.send_json({"error":"Choose Muse on this PC first."},403)
+                extra = planner_env(selected) if not FAKE_CMD else {}
+        except Exception:
+            return self.send_json({"error":"Reconnect your account in Models."},400)
         if mode not in ("dry-run", "guide", "drive", "background") or mode not in ALLOWED:
             audit("scope_denied", mode=mode, text=m.get("text"))
             return self.send_json({"error": "scope_denied", "mode": mode,
@@ -902,7 +1051,7 @@ class H(BaseHTTPRequestHandler):
         with lock:
             if state["proc"] and state["proc"].poll() is None:
                 return self.send_json({"error": "task_running"}, 409)
-            if not state["approved"] and not FAKE_CMD:
+            if not state["approved"] and not FAKE_CMD and not (OWNER and m.get("owner") == OWNER):
                 # No terminal prompt: the shell app shows an approval
                 # pill; Muse retries the task after approval.
                 if state["pending"]:
@@ -926,7 +1075,7 @@ class H(BaseHTTPRequestHandler):
             state["last_log"] = []
             nonce = uuid.uuid4().hex
             state["proc"] = subprocess.Popen(
-                stdin=subprocess.PIPE, env={**os.environ, "FREEFALL_PILL_NONCE": nonce,
+                stdin=subprocess.PIPE, env={**os.environ, **extra, "FREEFALL_PILL_NONCE": nonce,
                                             "FREEFALL_ALLOW_DRIVE": "0"},
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 args=cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,

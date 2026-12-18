@@ -1,7 +1,6 @@
 """Sign in with Muse loop test, local relay + fake agent.
 
-code (app/status file) -> muse_console approve (owner pill simulated by
-auto-approve policy) -> scoped token -> code reuse denied -> token
+code (app/status file) -> muse_console approve (isolated owner decision endpoint) -> scoped token -> code reuse denied -> token
 resume -> task -> planner request/reply -> app revoke (command file)
 -> old token denied -> fresh login code issued.
 Run: ../upstream/.venv/bin/python test_signin.py
@@ -51,7 +50,9 @@ async def main():
            "MUSE_AGENT_PORT": AGENT_PORT,
            "MUSE_AGENT_FAKE_CMD": sys.executable + " -V",
            "FREEFALL_RELAY_URL": RELAY,
-           "FREEFALL_PAIRING_POLICY": "auto-approve",
+           "FREEFALL_PAIRING_POLICY": "prompt",
+           "FREEFALL_OWNER_SECRET": "isolated-loopback-test",
+           "USERPROFILE":tmp, "HOME":tmp,
            "MUSE_AGENT_ADDR": f"127.0.0.1:{AGENT_PORT}",
            "FREEFALL_STATUS_FILE": status_file,
            "FREEFALL_COMMAND_FILE": command_file,
@@ -82,6 +83,30 @@ async def main():
 
         # Muse approves with the pasted code (CLI, as in chat flow).
         # drive requested too: agent ceiling must cap it out.
+        # Exercise the actual decision handshake, including the stale-owner failure.
+        def answer_fixture():
+            url = f"http://127.0.0.1:{AGENT_PORT}/muse/pairing-"
+            for _ in range(80):
+                time.sleep(.1)
+                with urllib.request.urlopen(url+"pending", timeout=2) as stream:
+                    pending = json.load(stream)["pending"]
+                if pending:
+                    body = {"id":pending["id"], "approve":True}
+                    def send():
+                        req = urllib.request.Request(url+"decision", data=json.dumps(body).encode(),
+                            headers={"Content-Type":"application/json"})
+                        return json.load(urllib.request.urlopen(req, timeout=2))
+                    try:
+                        send()
+                        raise AssertionError("missing owner accepted")
+                    except urllib.error.HTTPError as e:
+                        assert e.code == 403
+                    body["owner"] = "isolated-loopback-test"
+                    assert send()["approved"]
+                    return
+            raise AssertionError("no prompt")
+        owner = threading.Thread(target=answer_fixture,daemon=True)
+        owner.start()
         out = subprocess.run(
             [PY, "muse_console.py", "--relay", RELAY, "approve", code,
              "--scopes", "dry-run,guide,observe,planner,drive"],
