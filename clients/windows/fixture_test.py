@@ -6,19 +6,29 @@ with tempfile.TemporaryDirectory() as temp:
     cfg = pathlib.Path(temp) / ".config/freefall/config.toml"
     cfg.parent.mkdir(parents=True)
     cfg.write_text('provider="openai-compatible:muse"\ndecider="local"\n[base_urls]\nopenai-compatible="http://127.0.0.1:18895/v1"\n')
-    env = dict(USERPROFILE=temp, HOME=temp, MUSE_AGENT_PORT="18895",
+    env = dict(USERPROFILE=temp, HOME=temp, MUSE_AGENT_PORT="0", NIMBUS_READY_FILE=str(pathlib.Path(temp)/"test.ready"),
                SystemRoot=os.environ["SystemRoot"], TEMP=temp, TMP=temp)
     children = []
     def launch(*cmd):
         children.append(subprocess.Popen(cmd,env=env,cwd=temp))
         return children[-1]
     try:
-        launch(python,root/"agent/muse_agent.py")
+        planner = launch(python,root/"agent/muse_agent.py")
+        ready = pathlib.Path(env.pop("NIMBUS_READY_FILE"))
+        for _ in range(100):
+            if ready.exists():
+                break
+            time.sleep(.05)
+        pid, port = ready.read_text().split()
+        assert int(pid)==planner.pid and int(port)>0
+        base = f"http://127.0.0.1:{port}"
+        env["FREEFALL_OPENAI_COMPATIBLE_BASE_URL"]=base+"/v1"
+        print("Testing per-launch planner URL", base)
         brain = launch(python,"-I","-m","freefall.cli","serve","--host","127.0.0.1","--port","18896","--only-named-hosted")
         time.sleep(5)
         assert brain.poll() is None
         cli = launch(root/"bin/freefall-windows.exe","--fake","--brain","ws://127.0.0.1:18896/v1/session","--mode","dry-run","--text","describe fixture")
-        url = "http://127.0.0.1:18895/muse/"
+        url = base+"/muse/"
         received = False
         for _ in range(25):
             if cli.poll() is not None:

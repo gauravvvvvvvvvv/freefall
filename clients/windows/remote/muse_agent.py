@@ -939,9 +939,14 @@ class H(BaseHTTPRequestHandler):
                     host.write_text(saved.host_id if saved else str(uuid.uuid4()))
                 saved = saved or _login_mod.Credential("chatgpt","",host_id=host.read_text())
                 login = _login_mod.ChatGPTLogin.start(saved, agent_name="Nimbus")
-                if not webbrowser.open(login.auth_url):
+                try:
+                    if os.name == "nt":
+                        os.startfile(login.auth_url)
+                    elif not webbrowser.open(login.auth_url):
+                        raise OSError("Browser unavailable")
+                except OSError as exc:
                     login._server.server_close()
-                    raise ValueError("Could not open the default browser.")
+                    raise ValueError("Could not launch your default browser. Check your Windows browser settings.") from exc
                 _login_state["chatgpt"] = login
                 audit("login_start", provider="chatgpt")
                 return self.send_json({"ok": True,
@@ -1099,10 +1104,27 @@ class H(BaseHTTPRequestHandler):
         audit("task_end", exit=proc.wait())
 
 if __name__ == "__main__":
-    print(f"Muse planner agent on :{PORT}, allowed modes: "
+    print(f"Muse planner agent starting, allowed modes: "
           f"{sorted(ALLOWED)}", flush=True)
-    print("Brain config: provider openai-compatible:muse, "
-          f"base http://127.0.0.1:{PORT}/v1, decider local", flush=True)
+
     if sys.platform == "win32" and not FAKE_CMD:
         threading.Thread(target=emergency_watch, daemon=True).start()
-    ThreadingHTTPServer(("127.0.0.1", PORT), H).serve_forever()
+    class PlannerServer(ThreadingHTTPServer):
+        allow_reuse_address = False
+        def server_bind(self):
+            import socket
+            if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            super().server_bind()
+
+    server = PlannerServer(("127.0.0.1", PORT), H)
+    PORT = server.server_port
+    # Publish the actual bound socket only after listen() succeeds.
+    ready = os.environ.pop("NIMBUS_READY_FILE", "")
+    if ready:
+        path = Path(ready)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(f"{os.getpid()} {PORT}", encoding="ascii")
+        tmp.replace(path)
+    print(f"Nimbus planner ready on loopback port {PORT}", flush=True)
+    server.serve_forever()

@@ -4,6 +4,7 @@ const win=new JSDOM(fs.readFileSync(__dirname+"/index.html","utf8"),{runScripts:
 const calls=[], $=id=>win.document.getElementById(id);
 win.__TAURI__={core:{invoke:async (cmd,args)=>{
  calls.push(cmd);
+ if(cmd==="planner_url")return "http://127.0.0.1:18895";
  if(cmd==="model_action")return JSON.stringify({provider:"muse",model:"muse",baseUrl:""});
  if(cmd==="pairing_decide")return JSON.stringify({ok:true,approved:args.approve});
 }}};
@@ -16,7 +17,7 @@ win.structuredClone=structuredClone;win.eval(fs.readFileSync(__dirname+"/src/mai
  assert.equal($("confirm-pill").classList.contains("hidden"),false);
  $("confirm-now").click();
  await new Promise(r=>setTimeout(r,1100));
- assert.equal(calls.filter(v=>v==="attention").length,1);
+ assert.equal(calls.filter(v=>v==="attention").length,0); // native watcher only
  assert.equal(calls.filter(v=>v==="pairing_decide").length,1);
  assert.equal($("confirm-pill").classList.contains("hidden"),true);
  win.document.querySelector('[data-source="chatgpt"]').click();

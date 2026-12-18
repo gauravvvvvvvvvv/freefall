@@ -6,7 +6,7 @@ This is an unsigned portable preview. Extract the whole Windows ZIP and open Nim
 
 Select Models on the home screen. Choose Muse for chat pairing, ChatGPT for browser sign-in, or Other for an API key, a local server or a demo. An account connection selects a model automatically. Change model is optional. A ChatGPT sign-in uses the public OpenAI Responses API. OpenAI API keys use separate API billing.
 
-The Windows app owns its helper processes. A request should bring Nimbus forward and request a notification once. Notifications can be suppressed by Windows settings. Only approve requests you initiated. If an old preview was left running, exit it before opening this version.
+The Windows app owns its helper processes. The planner binds an exclusive loopback port selected by Windows. Nimbus checks the starting helper’s process ID before using the port for the UI, planner and relay. An older Freefall listener on 8795 can no longer intercept these requests. A request should bring Nimbus forward and request a notification once. Notifications can be suppressed by Windows settings. Only approve requests you initiated. If an old preview was left running, exit it before opening this version.
 
 ## Pairing
 
@@ -23,7 +23,7 @@ Default requested scopes are dry-run, guide, observe and planner. To request Dri
 
 ## Evidence and limits
 
-The previous preview reached the deployed WSS relay and showed Ready. The revised build still needs a Windows launch and real notification check. A local relay test used a fake task, a simulated owner using the approval endpoint and a synthetic planner request. It exercised wrong and consumed codes, reconnect, encrypted planner replies, Drive denial and revocation. A separate test ran the bundled brain and Windows --fake backend on a 1280x800 fixture with no model key. Neither test involved the actual Meta assistant.
+The older preview reached the deployed WSS relay, and Brave opened OpenAI sign-in after an orphaned Desktop helper was stopped. The dynamic-port build passed isolated owner pairing and a synthetic-screen task while port 8795 remained in use. Real browser authorization, a real Muse approval and Windows notification delivery are still unverified on that build. A local relay test used a fake task, a simulated owner using the approval endpoint and a synthetic planner request. It exercised wrong and consumed codes, reconnect, encrypted planner replies, Drive denial and revocation. A separate test ran the bundled brain and Windows --fake backend on a 1280x800 fixture with no model key. Neither test involved the actual Meta assistant.
 
 Still pending are real Muse approval, screen-based remote dry-run, hands-on Guide and Drive checks, confirmation and double-Esc tests on hardware, deployment hardening, and independent security review. Live voice, interruption, local speech, visual parity, signed installation, updates and Android remain incomplete. The Models screen replaces the separate Remote pane for pairing. No remote microphone command is exposed.
 

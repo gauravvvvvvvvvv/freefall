@@ -42,12 +42,14 @@ async def expect_fail(console, needle):
 
 
 async def main():
+    global AGENT_PORT
     tmp = tempfile.mkdtemp()
     status_file = os.path.join(tmp, "relay-status.json")
     command_file = os.path.join(tmp, "relay-command.json")
     token_file = os.path.join(tmp, "muse-session.json")
     env = {**os.environ,
-           "MUSE_AGENT_PORT": AGENT_PORT,
+           "MUSE_AGENT_PORT": "0",
+           "NIMBUS_READY_FILE":os.path.join(tmp, "agent.ready"),
            "MUSE_AGENT_FAKE_CMD": sys.executable + " -V",
            "FREEFALL_RELAY_URL": RELAY,
            "FREEFALL_PAIRING_POLICY": "prompt",
@@ -64,7 +66,16 @@ async def main():
         procs.append(subprocess.Popen([PY, "relay.py", "8792"], cwd=HERE))
         procs.append(subprocess.Popen([PY, "muse_agent.py"], cwd=HERE,
                                       env=env))
-        time.sleep(1.5)
+        for _ in range(100):
+            if os.path.exists(env["NIMBUS_READY_FILE"]):
+                break
+            await asyncio.sleep(.05)
+        with open(env["NIMBUS_READY_FILE"]) as ready:
+            pid, AGENT_PORT = ready.read().split()
+        assert int(pid) == procs[-1].pid
+        assert 0 < int(AGENT_PORT) < 65536
+        env["MUSE_AGENT_ADDR"] = f"127.0.0.1:{AGENT_PORT}"
+        print("Verified planner PID and dynamic port", AGENT_PORT)
         procs.append(subprocess.Popen([PY, "relay_agent.py"], cwd=HERE,
                                       env=env))
         await asyncio.sleep(2)

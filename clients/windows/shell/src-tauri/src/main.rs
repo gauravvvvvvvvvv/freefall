@@ -20,7 +20,17 @@ use tauri::{
     Manager, State,
 };
 
-const AGENT_ADDR: &str = "127.0.0.1:8795";
+static PLANNER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+fn agent_addr() -> &'static str {
+    PLANNER.get().map(String::as_str).unwrap_or("127.0.0.1:0")
+}
+
+#[tauri::command]
+fn planner_url(state: State<Sidecars>) -> Result<String, String> {
+    if !running(&state.agent) { return Err("Nimbus helper is offline".into()); }
+    Ok(format!("http://{}",agent_addr()))
+}
 const BRAIN_ADDR: &str = "127.0.0.1:8765";
 /// Placeholder until the Cloudflare relay is deployed. Override with
 /// FREEFALL_RELAY_URL env or ~/.freefall/relay-url.txt (one line).
@@ -41,7 +51,7 @@ fn owner_secret() -> &'static str {
 
 impl Drop for Sidecars {
     fn drop(&mut self) {
-        let _ = http(AGENT_ADDR, "POST", "/muse/stop", Some("{}"));
+        let _ = http(agent_addr(), "POST", "/muse/stop", Some("{}"));
         for slot in [&self.relay, &self.agent, &self.brain] {
             if let Ok(mut guard) = slot.lock() {
                 if let Some(mut child) = guard.take() {
@@ -236,6 +246,7 @@ fn relay_url() -> String {
 
 #[tauri::command]
 fn relay_start(state: State<Sidecars>) -> Result<(), String> {
+    if !running(&state.agent) { return Err("Planner is not ready".into()); }
     if running(&state.relay) {
         return Ok(());
     }
@@ -243,7 +254,7 @@ fn relay_start(state: State<Sidecars>) -> Result<(), String> {
     cmd.arg(agent_script("relay_agent.py"))
         .env("FREEFALL_RELAY_URL", relay_url())
         .env("FREEFALL_ALLOWED_MODES", "observe,dry-run,guide,planner,drive")
-        .env("MUSE_AGENT_ADDR", AGENT_ADDR);
+        .env("MUSE_AGENT_ADDR", agent_addr());
     *state.relay.lock().unwrap() = Some(spawn_logged(cmd, "relay")?);
     Ok(())
 }
@@ -263,13 +274,38 @@ fn agent_start(state: State<Sidecars>, allowed_modes: String) -> Result<(), Stri
     let dir = install_dir();
     let mut cmd = Command::new(python_path());
     let script = agent_script("muse_agent.py");
+    let ready = std::env::temp_dir().join(format!("nimbus-{}.ready", uuid::Uuid::new_v4()));
+    let port = PLANNER.get().and_then(|v| v.split_once(':')).map(|v| v.1).unwrap_or("0");
     cmd.arg(script)
+        .env("MUSE_AGENT_PORT", port)
+        .env("NIMBUS_READY_FILE", &ready)
         .env("FREEFALL_ALLOWED_MODES", allowed_modes)
         .env("FREEFALL_WINDOWS_BIN", dir.join("bin").join("freefall-windows.exe"))
         .env("FREEFALL_OWNER_SECRET", owner_secret())
         .env("FREEFALL_PAIRING", "in-app"); // approval via shell pill, no terminal
-    *state.agent.lock().unwrap() = Some(spawn_logged(cmd, "agent")?);
-    Ok(())
+    let mut child = spawn_logged(cmd, "agent")?;
+    for _ in 0..200 {
+        if let Ok(record) = std::fs::read_to_string(&ready) {
+            let _ = std::fs::remove_file(&ready);
+            if let Some((pid, value)) = record.split_once(' ') {
+                if let Ok(bound) = value.parse::<u16>() {
+                    if bound != 0 && pid == child.id().to_string() {
+                        let addr = format!("127.0.0.1:{bound}");
+                        if PLANNER.get_or_init(|| addr.clone()) == &addr {
+                            *state.agent.lock().unwrap() = Some(child);
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+            break;
+        }
+        if child.try_wait().ok().flatten().is_some() {break;}
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    Err("The bundled planner failed to start. See agent.log.".into())
 }
 
 #[tauri::command]
@@ -281,7 +317,7 @@ fn agent_stop(state: State<Sidecars>) {
 
 #[tauri::command]
 fn agent_status() -> Result<String, String> {
-    http(AGENT_ADDR, "GET", "/muse/status", None)
+    http(agent_addr(), "GET", "/muse/status", None)
 }
 
 #[tauri::command]
@@ -319,12 +355,12 @@ fn pairing_decide(id: String, approve: bool, scopes: String) -> Result<String, S
         "ttl_s": 3600
     })
     .to_string();
-    http(AGENT_ADDR, "POST", "/muse/pairing-decision", Some(&body))
+    http(agent_addr(), "POST", "/muse/pairing-decision", Some(&body))
 }
 
 #[tauri::command]
 fn pairing_pending() -> Result<String, String> {
-    http(AGENT_ADDR, "GET", "/muse/pairing-pending", None)
+    http(agent_addr(), "GET", "/muse/pairing-pending", None)
 }
 
 /// First run: config (Muse planner, no key, unless user picked another
@@ -464,7 +500,7 @@ fn delete_key(vendor: String) -> Result<(), String> {
 async fn model_action(mut data: serde_json::Value) -> Result<String,String> {
     tauri::async_runtime::spawn_blocking(move || {
         data["owner"] = serde_json::json!(owner_secret());
-        http(AGENT_ADDR, "POST", "/muse/model", Some(&data.to_string()))
+        http(agent_addr(), "POST", "/muse/model", Some(&data.to_string()))
     }).await.map_err(|e| e.to_string())?
 }
 
@@ -508,7 +544,7 @@ fn main() {
             brain_stop,
             relay_start,
             relay_stop,
-            attention, model_action, pairing_decide,
+            planner_url, model_action, pairing_decide,
             pairing_pending,
             doctor_run,
             store_key,
@@ -524,6 +560,22 @@ fn main() {
                 "muse".into(),
                 "http://127.0.0.1:8795/v1".into(),
             );
+            // WebView timers may be suspended when minimized. Wake the owner from native code.
+            let handle = app.handle().clone();
+            std::thread::spawn(move || {
+                let mut last = String::new();
+                loop {
+                    std::thread::sleep(Duration::from_millis(500));
+                    let Ok(body) = pairing_pending() else { continue; };
+                    let Ok(data) = serde_json::from_str::<serde_json::Value>(&body) else {continue;};
+                    if let Some(id) = data["pending"]["id"].as_str() {
+                        if id != last {
+                            last = id.to_owned();
+                            attention(handle.clone(), data["pending"]["source"] == "relay");
+                        }
+                    }
+                }
+            });
             let show = MenuItem::with_id(app, "show", "Open Nimbus", true, None::<&str>)?;
             let stop = MenuItem::with_id(app, "stop", "Stop task (Esc twice)", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
@@ -538,7 +590,7 @@ fn main() {
                             let _ = w.set_focus();
                         }
                     }
-                    "stop" => { let _ = http(AGENT_ADDR, "POST", "/muse/stop", Some("{}")); }
+                    "stop" => { let _ = http(agent_addr(), "POST", "/muse/stop", Some("{}")); }
                     "quit" => app.exit(0),
                     _ => {}
                 })

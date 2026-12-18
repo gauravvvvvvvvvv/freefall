@@ -41,13 +41,15 @@ async function shell(cmd, args = {}) {
 // First run / every launch self-heal: config + sidecars, no terminal.
 async function autoSetup() {
   pairingPollLoop();
-  for (let attempt = 0; attempt < 12; attempt++) {
+  for (let attempt = 0; ; attempt++) {
     try {
       applyProfile(await nativeModel({action:"current"}));
       return;
-    } catch { await new Promise(r => setTimeout(r, 500)); }
+    } catch {
+      if (attempt >= 5) $("model-current").textContent = "Reconnecting to the Nimbus helper…";
+      await new Promise(r => setTimeout(r, attempt < 10 ? 500 : 3000));
+    }
   }
-  $("model-current").textContent = "Nimbus couldn’t start. Close it and reopen it.";
 }
 let pairingPolling = false;
 async function pairingPollLoop() {
@@ -66,7 +68,7 @@ async function pairingPollLoop() {
           ? "Allow Muse to see your screen and tasks? " +
             (scopes.includes("drive") ? "Drive requested. Each task still needs permission." : "Dry runs and guidance only.")
           : "Allow this task? " + (req.text || ""));
-        if (tauriInvoke) shell("attention",{pairing});
+        // Native watcher shows the window even when JS timers are suspended.
         await new Promise(resolve => showConfirm(text, async approve => {
           try {
             const reply = tauriInvoke
@@ -117,11 +119,13 @@ function logLine(msg) {
 }
 
 // ---- agent API -------------------------------------------------------
+let plannerUrl = "";
 async function api(path, data, timeoutMs = 8000) {
+  if (tauriInvoke && !plannerUrl) plannerUrl = await tauriInvoke("planner_url");
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), timeoutMs);
   try {
-    const res = await fetch((tauriInvoke ? "http://127.0.0.1:8795" : settings.agentUrl.replace(/\/$/, "")) + path, {
+    const res = await fetch((tauriInvoke ? plannerUrl : settings.agentUrl.replace(/\/$/, "")) + path, {
       method: data ? "POST" : "GET",
       headers: data ? { "Content-Type": "application/json" } : {},
       body: data ? JSON.stringify(data) : undefined,
@@ -479,7 +483,14 @@ function chooseSource(id) {
     chatgpt:"Sign in with your ChatGPT account. Nimbus uses the first available model. Screen and task data go to OpenAI.",
     local:"Start Ollama or LM Studio on this PC. Nimbus will find your models.",
     openai:"API usage is billed separately from ChatGPT. Screen and task data go to OpenAI."
-  })[id] || "This service receives your screen and task when you run a task.";
+  })[id] ?? "This service receives your screen and task when you run a task.";
+  delete $("connect-service").dataset.reuse;
+  if (id==="chatgpt") api("/muse/login/status",{}).then(data=>{
+    if (draft==="chatgpt" && !busy && data.login?.chatgpt) {
+      $("connect-service").dataset.reuse="yes";
+      $("connect-service").textContent="Use signed-in ChatGPT";
+    }
+  }).catch(()=>{});
   $("connect-service").hidden=id==="muse" && settings.provider==="muse";
   $("connect-service").textContent=id==="chatgpt"?"Sign in with ChatGPT":
     id==="demo"?"Use offline demo":id==="muse"?"Use Muse":"Connect and use";
@@ -505,8 +516,9 @@ function bindPicker() {
     const message=$("model-message");
     message.textContent="Connecting…";
     try {
-      if (provider==="chatgpt" && action==="save" && !model) {
-        await api("/muse/login/chatgpt/start",{},15000);
+      if (provider==="chatgpt" && action==="save" && !model && !$("connect-service").dataset.reuse) {
+        const login = await api("/muse/login/chatgpt/start",{},15000);
+        if (!login.ok) throw Error("Browser sign-in did not start. Please try again.");
         message.textContent="Finish signing in in your browser. This window will update automatically.";
         await api("/muse/login/chatgpt/wait",{},365000);
       }
@@ -522,6 +534,10 @@ function bindPicker() {
         message.textContent="Saved. Your next task will use "+PROVIDERS[provider].label+".";
       }
     } catch(err) {
+      if (provider==="chatgpt") {
+        delete $("connect-service").dataset.reuse;
+        $("connect-service").textContent="Sign in with ChatGPT";
+      }
       message.textContent=err.message||String(err);
       $("choose-model").value=settings.model;
     } finally {
