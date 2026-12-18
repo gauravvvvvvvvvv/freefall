@@ -22,11 +22,35 @@ use tauri::{
 
 const AGENT_ADDR: &str = "127.0.0.1:8795";
 const BRAIN_ADDR: &str = "127.0.0.1:8765";
+/// Placeholder until the Cloudflare relay is deployed. Override with
+/// FREEFALL_RELAY_URL env or ~/.freefall/relay-url.txt (one line).
+/// The relay agent dials OUT to this; no inbound ports/firewall.
+const RELAY_URL_DEFAULT: &str = "wss://freefall-relay.mail-518.workers.dev";
 
 #[derive(Default)]
 struct Sidecars {
     brain: Mutex<Option<Child>>,
     agent: Mutex<Option<Child>>,
+    relay: Mutex<Option<Child>>,
+}
+
+fn owner_secret() -> &'static str {
+    static SECRET: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    SECRET.get_or_init(|| uuid::Uuid::new_v4().to_string())
+}
+
+impl Drop for Sidecars {
+    fn drop(&mut self) {
+        let _ = http(AGENT_ADDR, "POST", "/muse/stop", Some("{}"));
+        for slot in [&self.relay, &self.agent, &self.brain] {
+            if let Ok(mut guard) = slot.lock() {
+                if let Some(mut child) = guard.take() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+        }
+    }
 }
 
 fn install_dir() -> PathBuf {
@@ -64,10 +88,35 @@ fn running(slot: &Mutex<Option<Child>>) -> bool {
         .unwrap_or(false)
 }
 
+fn log_file(name: &str) -> PathBuf {
+    let home = std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME")).unwrap_or_default();
+    PathBuf::from(home).join(".freefall").join("logs")
+        .join(format!("{name}.log"))
+}
+
+/// Sidecars log to ~/.freefall/logs/<name>.log (append). A crashed
+/// relay/agent/brain must be diagnosable from Doctor, never silent.
 fn spawn_hidden(mut cmd: Command) -> Result<Child, String> {
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+    spawn_logged(cmd, "sidecar")
+}
+
+fn spawn_logged(mut cmd: Command, name: &str) -> Result<Child, String> {
+    let path = log_file(name);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let open = || std::fs::OpenOptions::new()
+        .create(true).append(true).open(&path);
+    match (open(), open()) {
+        (Ok(out), Ok(err)) => {
+            cmd.stdout(Stdio::from(out)).stderr(Stdio::from(err));
+        }
+        _ => {
+            cmd.stdout(Stdio::null()).stderr(Stdio::null());
+        }
+    }
+    cmd.stdin(Stdio::null());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -119,20 +168,78 @@ fn write_config(provider: String, model: String, base_url: String) -> Result<Str
     Ok(path.display().to_string())
 }
 
+
+fn python_path() -> PathBuf {
+    let dir = install_dir();
+    let upstream = PathBuf::from(r"C:\Program Files\Freefall");
+    // Brain python first: relay_agent needs websockets, pinned there.
+    [dir.join("brain").join("python").join("python.exe"),
+     upstream.join("brain").join("python").join("python.exe")]
+        .into_iter().find(|p| p.exists())
+        .unwrap_or_else(|| PathBuf::from("python.exe"))
+}
+
+fn agent_script(name: &str) -> PathBuf {
+    let dir = install_dir();
+    let upstream = PathBuf::from(r"C:\Program Files\Freefall");
+    [dir.join("agent").join(name), dir.join(name),
+     upstream.join("agent").join(name)]
+        .into_iter().find(|p| p.exists())
+        .unwrap_or_else(|| dir.join("agent").join(name))
+}
+
+fn relay_url() -> String {
+    if let Ok(u) = std::env::var("FREEFALL_RELAY_URL") {
+        if !u.trim().is_empty() {
+            return u.trim().to_string();
+        }
+    }
+    let home = std::env::var("USERPROFILE").unwrap_or_default();
+    let file = PathBuf::from(home).join(".freefall").join("relay-url.txt");
+    if let Ok(u) = std::fs::read_to_string(file) {
+        let u = u.trim();
+        if !u.is_empty() {
+            return u.to_string();
+        }
+    }
+    RELAY_URL_DEFAULT.to_string()
+}
+
+#[tauri::command]
+fn relay_start(state: State<Sidecars>) -> Result<(), String> {
+    if running(&state.relay) {
+        return Ok(());
+    }
+    let mut cmd = Command::new(python_path());
+    cmd.arg(agent_script("relay_agent.py"))
+        .env("FREEFALL_RELAY_URL", relay_url())
+        .env("FREEFALL_ALLOWED_MODES", "observe,dry-run,guide,planner,drive")
+        .env("MUSE_AGENT_ADDR", AGENT_ADDR);
+    *state.relay.lock().unwrap() = Some(spawn_logged(cmd, "relay")?);
+    Ok(())
+}
+
+#[tauri::command]
+fn relay_stop(state: State<Sidecars>) {
+    if let Some(mut c) = state.relay.lock().unwrap().take() {
+        let _ = c.kill();
+    }
+}
+
 #[tauri::command]
 fn agent_start(state: State<Sidecars>, allowed_modes: String) -> Result<(), String> {
     if running(&state.agent) {
         return Ok(());
     }
     let dir = install_dir();
-    let python = dir.join("brain").join("python").join("python.exe");
-    let script = dir.join("agent").join("muse_agent.py");
-    let mut cmd = Command::new(python);
+    let mut cmd = Command::new(python_path());
+    let script = agent_script("muse_agent.py");
     cmd.arg(script)
         .env("FREEFALL_ALLOWED_MODES", allowed_modes)
         .env("FREEFALL_WINDOWS_BIN", dir.join("bin").join("freefall-windows.exe"))
+        .env("FREEFALL_OWNER_SECRET", owner_secret())
         .env("FREEFALL_PAIRING", "in-app"); // approval via shell pill, no terminal
-    *state.agent.lock().unwrap() = Some(spawn_hidden(cmd)?);
+    *state.agent.lock().unwrap() = Some(spawn_logged(cmd, "agent")?);
     Ok(())
 }
 
@@ -153,8 +260,15 @@ fn brain_start(state: State<Sidecars>) -> Result<(), String> {
     if running(&state.brain) {
         return Ok(());
     }
-    let cmd = Command::new(install_dir().join("freefall-brain.cmd"));
-    *state.brain.lock().unwrap() = Some(spawn_hidden(cmd)?);
+    let dir = install_dir();
+    let upstream = PathBuf::from(r"C:\Program Files\Freefall");
+    if dir.join("brain/python/python.exe").exists() { return Ok(()); } // Windows client starts the authenticated brain per task.
+    let brain = [dir.join("freefall-brain.cmd"),
+                 upstream.join("freefall-brain.cmd")]
+        .into_iter().find(|p| p.exists())
+        .unwrap_or_else(|| dir.join("freefall-brain.cmd"));
+    let cmd = Command::new(brain);
+    *state.brain.lock().unwrap() = Some(spawn_logged(cmd, "brain")?);
     Ok(())
 }
 
@@ -171,7 +285,7 @@ fn brain_stop(state: State<Sidecars>) {
 #[tauri::command]
 fn pairing_decide(id: String, approve: bool, scopes: String) -> Result<String, String> {
     let body = serde_json::json!({
-        "id": id, "approve": approve,
+        "id": id, "approve": approve, "owner": owner_secret(),
         "scopes": scopes.split(',').map(|s| s.trim()).collect::<Vec<_>>(),
         "ttl_s": 3600
     })
@@ -210,12 +324,16 @@ fn setup_first_run(
     for sub in [".freefall", ".freefall\\models", ".freefall\\logs"] {
         let _ = std::fs::create_dir_all(PathBuf::from(&home).join(sub));
     }
-    let agent = agent_start(state.clone(), "observe,dry-run,guide,planner".into())
+    let agent = agent_start(state.clone(), "observe,dry-run,guide,planner,drive".into())
         .map_err(|e| format!("agent: {e}"))
         .err();
-    let brain = brain_start(state).map_err(|e| format!("brain: {e}")).err();
+    let brain = brain_start(state.clone())
+        .map_err(|e| format!("brain: {e}")).err();
+    let relay = relay_start(state)
+        .map_err(|e| format!("relay: {e}")).err();
     Ok(serde_json::json!({
         "config": cfg, "agent_error": agent, "brain_error": brain,
+        "relay_error": relay, "relay_url": relay_url(),
         "first_run": true
     })
     .to_string())
@@ -248,13 +366,36 @@ fn doctor_run(state: State<Sidecars>, auto_fix: bool) -> Result<String, String> 
     }
     check("config written", config_path().exists(), "auto-fix writes Muse planner default");
     if !running(&state.agent) && auto_fix {
-        let _ = agent_start(state.clone(), "observe,dry-run,guide,planner".into());
+        let _ = agent_start(state.clone(), "observe,dry-run,guide,planner,drive".into());
     }
     check("planner agent running", running(&state.agent), "auto-fix restarts sidecar");
     if !running(&state.brain) && auto_fix {
         let _ = brain_start(state.clone());
     }
     check("brain running", running(&state.brain), "auto-fix restarts sidecar");
+    check(
+        "relay agent installed",
+        dir.join("agent").join("relay_agent.py").exists(),
+        "reinstall Freefall",
+    );
+    if !running(&state.relay) && auto_fix {
+        let _ = relay_start(state.clone());
+    }
+    check("relay agent running", running(&state.relay),
+          "auto-fix restarts sidecar");
+    let relay_tail = std::fs::read_to_string(log_file("relay"))
+        .map(|t| t.lines().rev().take(4).collect::<Vec<_>>()
+            .into_iter().rev().collect::<Vec<_>>().join(" | "))
+        .unwrap_or_else(|_| "no relay.log yet".into());
+    check("relay log", running(&state.relay), &relay_tail);
+    check("relay python", python_path().exists()
+          || python_path().to_string_lossy() == "python.exe",
+          &format!("python: {} script: {}",
+                   python_path().display(),
+                   agent_script("relay_agent.py").display()));
+    check("relay url configured",
+          !relay_url().contains("REPLACE-ME"),
+          "deploy relay, put wss URL in ~/.freefall/relay-url.txt");
     check(
         "brain port reachable",
         TcpStream::connect(BRAIN_ADDR).is_ok(),
@@ -304,6 +445,8 @@ fn main() {
             agent_status,
             brain_start,
             brain_stop,
+            relay_start,
+            relay_stop,
             pairing_decide,
             pairing_pending,
             doctor_run,
@@ -320,7 +463,7 @@ fn main() {
                 "muse".into(),
                 "http://127.0.0.1:8795/v1".into(),
             );
-            let show = MenuItem::with_id(app, "show", "Open Freefall", true, None::<&str>)?;
+            let show = MenuItem::with_id(app, "show", "Open Nimbus", true, None::<&str>)?;
             let stop = MenuItem::with_id(app, "stop", "Stop task (Esc twice)", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&show, &stop, &quit])?;
@@ -334,6 +477,7 @@ fn main() {
                             let _ = w.set_focus();
                         }
                     }
+                    "stop" => { let _ = http(AGENT_ADDR, "POST", "/muse/stop", Some("{}")); }
                     "quit" => app.exit(0),
                     _ => {}
                 })

@@ -1,4 +1,6 @@
-// Freefall Windows shell frontend, Live-first: the primary surface is an
+// Nimbus Windows shell frontend — macOS Nimbus popover, exactly:
+// header + ask field + Live toggle + mode segments + Now + Recent.
+// Live-first: the primary surface is an
 // always-on realtime voice+screen session (talk, it acts mid-sentence,
 // barge in to interrupt), like the macOS app. Task mode (typed /
 // push-to-talk batch tasks) is the secondary tab. One UI for the Tauri
@@ -23,6 +25,7 @@ const DEFAULTS = {
   stt: "local", sttLang: "", pointer: "normal",
   confirm: { send: true, delete: true, pay: true, credentials: true },
   excludeApps: "", appNotes: true, autostart: false, autoupdate: true,
+  appearance: "light", showBuddy: true,
   agentUrl: new URLSearchParams(location.search).get("agent") ||
     "http://127.0.0.1:8795",
 };
@@ -51,30 +54,38 @@ async function pairingPollLoop() {
   if (pairingPolling) return; pairingPolling = true;
   while (true) {
     try {
-      const raw = tauriInvoke ? await shell("pairing_pending")
-        : JSON.stringify(await api("/muse/pairing-pending", null, 3500));
-      const req = raw ? JSON.parse(raw) : null;
-      if (req?.id) await new Promise((resolve) => {
-        showConfirm(`Pairing request from ${req.label || "console"}: ` +
-          `scopes ${(req.scopes || []).join(", ")}` +
+      const raw = JSON.stringify(await api("/muse/pairing-pending", null, 3500));
+      const data = raw ? JSON.parse(raw) : null;
+      const req = data?.pending || (data?.id ? data : null);
+      if (req && !data?.decided) await new Promise((resolve) => {
+        const scopes = req.requested_scopes || req.scopes || [];
+        showConfirm(req.question || (req.source === "relay"
+            ? `Allow Muse (Meta AI) to receive screen frames and tasks over the encrypted Cloudflare relay? Permissions: ${scopes.join(", ")}`
+            : `Pairing request from ${req.label || "console"}: ` +
+              `scopes ${scopes.join(", ")}`) +
           (req.fingerprint ? `, key ${req.fingerprint}` : ""),
           async (ok) => {
-            await shell("pairing_decide", { id: req.id, approve: ok,
-              scopes: (req.scopes || []).join(",") });
+            // muse_agent HTTP is the decision channel relay_agent
+            // polls; works in Tauri and browser alike.
+            if (tauriInvoke) await shell("pairing_decide", {id: req.id, approve: ok, scopes: scopes.join(",")});
+            else await api("/muse/pairing-decision",
+              { id: req.id, approve: ok, scopes }, 3500).catch(() => {});
             resolve();
-          });
+          }, req.seconds);
       });
     } catch { /* agent offline or endpoint not landed yet */ }
-    await new Promise((r) => setTimeout(r, 4000));
+    await new Promise((r) => setTimeout(r, 400));
   }
 }
 let plannerId = null;
 let pollingPlanner = false;
 
 function load(key, fallback) {
-  try { return { ...structuredClone(fallback),
-    ...JSON.parse(localStorage.getItem(key) || "{}") }; }
-  catch { return structuredClone(fallback); }
+  try {
+    const raw = JSON.parse(localStorage.getItem(key) || "null");
+    if (Array.isArray(fallback)) return Array.isArray(raw) ? raw : fallback;
+    return { ...structuredClone(fallback), ...(raw || {}) };
+  } catch { return structuredClone(fallback); }
 }
 function saveSettings() {
   localStorage.setItem(LS_SETTINGS, JSON.stringify(settings));
@@ -112,19 +123,38 @@ async function api(path, data, timeoutMs = 8000) {
   } finally { clearTimeout(timer); }
 }
 
+function setStatus(text, dot) {
+  $("agent-status").textContent = text;
+  $("status-dot").className = "dot " + dot;
+}
+function sendingText() {
+  const p = PROVIDERS[settings.provider];
+  const who = settings.provider === "muse" ? "Muse"
+    : settings.provider === "demo" || settings.provider === "local"
+    ? "nothing leaves this PC"
+    : (p?.label || settings.provider) +
+      (settings.model ? " (" + settings.model + ")" : "");
+  return (settings.scope === "private" ? "One app" : "Whole screen") +
+    " · " + who;
+}
 async function refreshStatus() {
   try {
     const s = await api("/muse/status", null, 3500);
     agentOnline = true;
-    $("agent-status").textContent =
-      `agent online · allowed: ${(s.allowed || []).join(", ")}` +
-      (s.task_running ? " · task running" : "");
+    setStatus(s.task_running ? "Working" : "Ready",
+      s.task_running ? "orange" : "green");
+    $("agent-status").title =
+      `agent online · allowed: ${(s.allowed || []).join(", ")}`;
+    $("sending-line").classList.remove("hidden");
+    $("sending-text").textContent = sendingText();
     $("remote-status").textContent = "connected to agent";
     if (Array.isArray(s.log) && s.log.length)
       $("task-log").dataset.agentLog = s.log.join("\n");
   } catch {
     agentOnline = false;
-    $("agent-status").textContent = "agent offline";
+    setStatus("Waiting for you", "amber");
+    $("agent-status").title = "agent offline";
+    $("sending-line").classList.add("hidden");
     $("remote-status").textContent = "not connected";
   }
   $("offline-banner").classList.toggle("hidden", agentOnline);
@@ -132,15 +162,29 @@ async function refreshStatus() {
 }
 
 // ---- companion -------------------------------------------------------
-const COMPANION_STATES = ["idle", "listening", "thinking", "acting",
-  "speaking", "working", "paused", "error", "done"];
+const COMPANION_STATES = ["idle", "listening", "thinking", "working",
+  "paused", "error", "done"];
+const COMPANION_GLYPH = { paused: "||", waiting: "||", error: "!", done: "\u2713" };
+const COMPANION_DOT = { idle: "orange", listening: "orange", thinking: "orange",
+  acting: "orange", speaking: "orange", working: "orange",
+  paused: "amber", waiting: "amber", error: "red", done: "green" };
 function setCompanion(state) {
-  for (const id of ["companion", "companion-mini", "live-companion"]) {
-    const el = $(id);
-    if (el) el.className = "companion " + state;
+  const mini = $("companion-mini");
+  if (mini) mini.className = "drop " + state;
+  const drop = $("companion-drop");
+  if (drop) {
+    drop.className = "drop big " + state;
+    drop.innerHTML = COMPANION_GLYPH[state]
+      ? `<span class="glyph">${COMPANION_GLYPH[state]}</span>` : "";
   }
+  const wrap = $("companion");
+  if (wrap) wrap.className = "companion " + state;
   $("companion-label").textContent =
+    state === "error" ? "Can't do that" :
     state[0].toUpperCase() + state.slice(1);
+  $("companion-dot").className = "dot " + (COMPANION_DOT[state] || "orange");
+  if (state === "waiting" || state === "paused")
+    setStatus("Waiting for you", "amber");
 }
 function buildCompanionStates() {
   const wrap = $("companion-states");
@@ -154,7 +198,7 @@ function drawInk(kind) {
   const svg = $("overlay-ink");
   const W = svg.clientWidth || 600, H = svg.clientHeight || 230;
   svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
-  const ink = "#ffb454";
+  const ink = "#ff6233";
   if (kind === "clear") { svg.innerHTML = ""; return; }
   if (kind === "point")
     svg.innerHTML = `<circle cx="${W * .38}" cy="${H * .42}" r="7" fill="${ink}"/>
@@ -175,10 +219,10 @@ function drawInk(kind) {
 
 // ---- modes, scope, tasks --------------------------------------------
 const MODE_HELP = {
-  "dry-run": "Plans every step and shows where it would act. Clicks nothing.",
-  background: "Acts inside the private app only. Your pointer never moves; keep working elsewhere.",
-  drive: "Uses your real mouse and keyboard. You move to take over.",
-  guide: "Explains, points and draws. Never clicks or types.",
+  "dry-run": "Shows what it would do. Nothing is clicked.",
+  background: "Acts in your apps while you keep working. Your pointer stays put.",
+  drive: "Uses your real mouse and keyboard. Move to take over.",
+  guide: "Explains, points and draws. You do the clicking; it never acts.",
 };
 function currentScope() {
   return document.querySelector('input[name="scope"]:checked')?.value || "whole";
@@ -194,29 +238,83 @@ function renderMode() {
   $("drive-consent").checked = !!settings.driveConsent;
   $("scope-badge").textContent = settings.mode +
     (currentScope() === "private" ? " · private" : "");
-  $("private-row").classList.toggle("hidden",
-    currentScope() !== "private" && settings.mode !== "background");
+  $("private-row").classList.toggle("hidden", currentScope() !== "private");
+}
+// ---- Now card (mac now/stepRow) ---------------------------------------
+let nowTimer = null, nowStarted = 0;
+function renderSteps(steps) {
+  const ol = $("now-steps"); ol.innerHTML = "";
+  $("now-empty").classList.toggle("hidden", steps.length > 0);
+  for (const st of steps) {
+    const li = document.createElement("li");
+    li.className = st.status;
+    li.innerHTML = `<span class="glyph">${st.status === "done" ? "\u2713" :
+      st.status === "failed" ? "\u2715" : ""}</span>
+      <span class="step-text"></span><span class="step-time"></span>`;
+    li.children[1].textContent = st.text;
+    li.children[2].textContent = st.time || "";
+    ol.appendChild(li);
+  }
+}
+function nowStart(title) {
+  $("now-title").textContent = title;
+  nowStarted = Date.now();
+  clearInterval(nowTimer);
+  const tick = () => {
+    const sec = Math.floor((Date.now() - nowStarted) / 1000);
+    $("now-timer").textContent =
+      Math.floor(sec / 60) + ":" + String(sec % 60).padStart(2, "0");
+  };
+  tick(); nowTimer = setInterval(tick, 500);
+  renderSteps([{ status: "active", text: "Planning" },
+               { status: "todo", text: "Acting" },
+               { status: "todo", text: "Check the result" }]);
+}
+function nowFinish(ok, note) {
+  clearInterval(nowTimer);
+  renderSteps([
+    { status: "done", text: "Planned" },
+    { status: ok ? "done" : "failed", text: note || (ok ? "Done" : "Stopped") },
+  ]);
+  setStatus(ok ? "Ready" : "Waiting for you", ok ? "green" : "amber");
 }
 function addHistory(entry) {
   history.unshift({ ts: Date.now(), ...entry });
   saveHistory(); renderHistory();
 }
+function ago(ts) {
+  const sec = (Date.now() - ts) / 1000;
+  if (sec < 3600) return Math.max(1, Math.round(sec / 60)) + " m";
+  if (sec < 86400) return Math.round(sec / 3600) + " h";
+  return new Date(ts).toLocaleDateString(undefined, { weekday: "short" });
+}
 function renderHistory() {
-  const list = $("history-list"); list.innerHTML = "";
   $("history-empty").classList.toggle("hidden", history.length > 0);
-  for (const h of history) {
-    const li = document.createElement("li");
-    li.innerHTML = `<div></div><div class="hist-meta"></div>`;
-    li.children[0].textContent = h.text;
-    li.children[1].textContent =
-      `${new Date(h.ts).toLocaleString()} · ${h.mode}` +
-      (h.private ? ` · private ${h.private}` : "") + ` · ${h.status}`;
-    const rerun = document.createElement("button");
-    rerun.textContent = "Run again"; rerun.className = "ghost";
-    rerun.onclick = () => sendTask(h.text, h.mode, h.private);
-    li.appendChild(rerun);
-    list.appendChild(li);
-  }
+  const fill = (list, full) => {
+    if (!list) return;
+    list.innerHTML = "";
+    for (const h of history.slice(0, full ? 100 : 4)) {
+      const li = document.createElement("li");
+      const done = !/offline|denied|failed/.test(h.status);
+      li.innerHTML = `<span class="glyph" style="width:17px;height:17px;border-radius:50%;
+        display:grid;place-items:center;font-size:9px;font-weight:800;
+        color:var(--canopy);background:var(--canopy-soft)">${done ? "\u2713" : "\u2715"}</span>
+        <span class="hist-title"></span><span class="hist-meta"></span>`;
+      li.children[1].textContent = h.text;
+      li.children[1].title = `${new Date(h.ts).toLocaleString()} · ${h.mode}` +
+        (h.private ? ` · private ${h.private}` : "") + ` · ${h.status}`;
+      li.children[2].textContent = ago(h.ts);
+      if (full) {
+        const rerun = document.createElement("button");
+        rerun.textContent = "Run again"; rerun.className = "link-btn";
+        rerun.onclick = () => { showView("popover"); sendTask(h.text, h.mode, h.private); };
+        li.appendChild(rerun);
+      }
+      list.appendChild(li);
+    }
+  };
+  fill($("history-list"), false);
+  fill($("history-full"), true);
 }
 async function sendTask(text, mode, privateApp) {
   text = (text || "").trim();
@@ -229,6 +327,8 @@ async function sendTask(text, mode, privateApp) {
     toast("Background mode needs a private app name"); return;
   }
   setCompanion("thinking");
+  nowStart(text);
+  setStatus("Working", "orange");
   logLine(`task (${mode}${privateApp ? ", private " + privateApp : ""}): ${text}`);
   try {
     const r = await api("/muse/task",
@@ -244,6 +344,7 @@ async function sendTask(text, mode, privateApp) {
     addHistory({ text, mode, private: privateApp || "",
       status: agentOnline ? "denied: " + why : "offline" });
     setCompanion("error");
+    nowFinish(false, "Not started: " + why);
     refreshStatus();
   }
 }
@@ -262,6 +363,7 @@ function pollTaskLog() {
           history[0].status = "finished"; saveHistory(); renderHistory();
         }
         setCompanion("done");
+        nowFinish(true, "Done");
         logLine("task finished");
       }
     } catch { clearInterval(logPoll); refreshStatus(); }
@@ -270,6 +372,7 @@ function pollTaskLog() {
 async function stopAll() {
   if (live.on) liveEnd("global stop");
   setCompanion("paused");
+  nowFinish(false, "Stopped");
   try { await api("/muse/stop", {}); logLine("stop sent"); toast("Stopped"); }
   catch { logLine("stop failed: agent offline. Esc twice on the laptop stops it."); }
 }
@@ -326,12 +429,12 @@ const PROVIDERS = {
     note: "No key. Muse plans from the console/chat; frames go to Muse only." },
   demo: { label: "Demo", key: false,
     note: "Scripted offline model. Dry-run only, nothing leaves the laptop." },
-  chatgpt: { label: "ChatGPT plan", key: false, login: true,
-    note: "Official Codex browser login in the shell; uses your ChatGPT plan." },
+  chatgpt: { label: "ChatGPT plan", key: false, login: "chatgpt",
+    note: "Sign in with ChatGPT in your browser; uses your plan, no API key." },
   openai: { label: "OpenAI", key: true,
     url: () => "https://api.openai.com/v1/models",
     headers: (k) => ({ Authorization: "Bearer " + k }) },
-  anthropic: { label: "Anthropic", key: true,
+  anthropic: { label: "Anthropic", key: true, login: "claude",
     url: () => "https://api.anthropic.com/v1/models?limit=100",
     headers: (k) => ({ "x-api-key": k, "anthropic-version": "2023-06-01",
       "anthropic-dangerous-direct-browser-access": "true" }) },
@@ -411,6 +514,8 @@ async function fetchModels(provider, key, baseUrl, statusEl) {
 function renderProviderUI() {
   const p = PROVIDERS[settings.provider] || PROVIDERS.muse;
   $("login-row").classList.toggle("hidden", !p.login);
+  $("login-chatgpt").classList.toggle("hidden", p.login !== "chatgpt");
+  $("login-claude").classList.toggle("hidden", p.login !== "claude");
   $("set-api-key").disabled = !p.key;
   $("set-api-key").placeholder = p.key
     ? "stored in Windows Credential Manager, never here"
@@ -477,7 +582,8 @@ function bindSettings() {
     });
   });
   $("set-ptt").value = settings.ptt;
-  $("ptt-hint").textContent = "or hold " + settings.ptt;
+  $("ptt-hint").textContent = "^" + settings.ptt.split("+").at(-1);
+  $("ptt-keycap").textContent = "^" + settings.ptt.split("+").at(-1);
   $("record-ptt").onclick = () => {
     $("set-ptt").value = "press keys...";
     const onKey = (e) => {
@@ -492,7 +598,8 @@ function bindSettings() {
       if (parts.length && !["Ctrl", "Alt", "Shift", "Win"].includes(parts.at(-1))) {
         settings.ptt = parts.join("+");
         $("set-ptt").value = settings.ptt;
-        $("ptt-hint").textContent = "or hold " + settings.ptt;
+        $("ptt-hint").textContent = "^" + settings.ptt.split("+").at(-1);
+        $("ptt-keycap").textContent = $("ptt-hint").textContent;
         saveSettings();
         removeEventListener("keydown", onKey, true);
       }
@@ -510,23 +617,94 @@ function bindSettings() {
     }
   };
   $("model-search").addEventListener("input", (e) => renderModelList(e.target.value));
-  $("login-chatgpt").onclick = () =>
-    toast("Shell stub: starts the official Codex browser login (codex login). No key is pasted here.");
+  // Subscription login via the local agent (providers/login.py behind
+  // /muse/login/*): agent opens the browser flow, token lands in
+  // Credential Manager, never in this page. Claude shows a code to paste.
+  const loginCall = async (path, body) => {
+    const res = await fetch(settings.agentUrl.replace(/\/$/, "") + path, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body || {}) });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || ("login failed " + res.status));
+    return data;
+  };
+  $("login-chatgpt").onclick = async () => {
+    try {
+      const d = await loginCall("/muse/login/chatgpt/start");
+      window.open(d.auth_url, "_blank");
+      $("login-note").textContent = "Finish sign-in in your browser, then come back.";
+      const done = await loginCall("/muse/login/chatgpt/wait");
+      $("login-note").textContent = "Signed in" + (done.email ? " as " + done.email : "") +
+        (done.model ? " · " + done.model : "");
+      if (done.model) { settings.model = done.model; $("set-model").value = done.model; saveSettings(); }
+    } catch (e) { $("login-note").textContent = e.message; }
+  };
+  $("login-claude").onclick = async () => {
+    try {
+      const d = await loginCall("/muse/login/claude/start");
+      window.open(d.auth_url, "_blank");
+      $("login-code").classList.remove("hidden");
+      $("login-code-submit").classList.remove("hidden");
+      $("login-note").textContent = "Approve in your browser, copy the code it shows, paste it here.";
+    } catch (e) { $("login-note").textContent = e.message; }
+  };
+  $("login-code-submit").onclick = async () => {
+    try {
+      const done = await loginCall("/muse/login/claude/complete",
+        { code: $("login-code").value.trim() });
+      $("login-code").value = "";
+      $("login-note").textContent = "Signed in" + (done.email ? " as " + done.email : "");
+    } catch (e) { $("login-note").textContent = e.message; }
+  };
   $("rerun-onboarding").onclick = () => startOnboarding(true);
   $("preview-confirm").onclick = () =>
     showConfirm("Press Search in the target app?");
   renderProviderUI();
+  const applyTheme = () => {
+    const dark = settings.appearance === "dark" ||
+      (settings.appearance === "system" &&
+       matchMedia("(prefers-color-scheme: dark)").matches);
+    document.documentElement.dataset.theme = dark ? "dark" : "light";
+  };
+  const appSel = $("set-appearance");
+  appSel.value = settings.appearance || "light";
+  appSel.onchange = () => { settings.appearance = appSel.value; saveSettings(); applyTheme(); };
+  applyTheme();
+  const buddy = $("set-buddy");
+  buddy.checked = settings.showBuddy !== false;
+  buddy.onchange = () => { settings.showBuddy = buddy.checked; saveSettings();
+    $("companion").style.visibility = buddy.checked ? "" : "hidden"; };
+  const risky = $("confirm-risky");
+  const syncRisky = () => {
+    risky.checked = ["send","delete","pay","credentials"]
+      .some((k) => settings.confirm[k] !== false);
+    $("confirm-detail").style.opacity = risky.checked ? "" : ".45";
+  };
+  risky.onchange = () => {
+    for (const k of ["send","delete","pay","credentials"]) {
+      settings.confirm[k] = risky.checked;
+      $("confirm-" + k).checked = risky.checked;
+    }
+    saveSettings(); syncRisky();
+  };
+  syncRisky();
 }
 
 // ---- confirmation pill (UI wired; agent endpoint is stub) ------------
 let confirmTimer = null;
-function showConfirm(text, onAnswer) {
+function showConfirm(text, onAnswer, seconds = 30) {
   const pill = $("confirm-pill");
   $("confirm-text").textContent = text;
   pill.classList.remove("hidden");
   setCompanion("paused");
-  let left = 30;
-  $("confirm-count").textContent = left + "s";
+  let left = Math.max(1, Math.floor(seconds));
+  const ring = () => {
+    $("confirm-count").textContent = left;
+    $("confirm-in").textContent = "in " + left + " s";
+    const arc = $("confirm-ring-arc");
+    if (arc) arc.style.strokeDashoffset = String(97.4 * (1 - left / 30));
+  };
+  ring();
   clearInterval(confirmTimer);
   const finish = (ok) => {
     clearInterval(confirmTimer);
@@ -536,7 +714,7 @@ function showConfirm(text, onAnswer) {
     onAnswer?.(ok);
   };
   confirmTimer = setInterval(() => {
-    $("confirm-count").textContent = --left + "s";
+    left--; ring();
     if (left <= 0) finish(false); // no answer means no
   }, 1000);
   $("confirm-cancel").onclick = () => finish(false);
@@ -548,7 +726,7 @@ async function runDoctor() {
   const rows = [];
   const online = await refreshStatus();
   rows.push([online, "Laptop agent reachable at " + settings.agentUrl,
-    online ? "" : "start muse_agent.py on the laptop"]);
+    online ? "" : "the shell starts it itself; check Settings > Doctor"]);
   let allowed = [];
   if (online) {
     try { allowed = (await api("/muse/status", null, 3500)).allowed || []; }
@@ -564,7 +742,7 @@ async function runDoctor() {
     settings.model ? "" : "fetch and pick a model, or use Muse planner"]);
   rows.push([settings.mode !== "drive" || settings.driveConsent,
     "Drive consent", settings.mode === "drive" && !settings.driveConsent
-      ? "toggle consent in the Ask tab" : ""]);
+      ? "turn on Allow Drive mode in Settings > Safety" : ""]);
   rows.push([settings.mode !== "background" || !!settings.privateApp,
     "Private app for Background mode", settings.privateApp || "not set"]);
   const mic = await navigator.permissions?.query({ name: "microphone" })
@@ -574,6 +752,16 @@ async function runDoctor() {
   rows.push([!!(window.SpeechRecognition || window.webkitSpeechRecognition),
     "Browser speech recognition (prototype PTT)",
     "shell uses local Whisper/Parakeet or cloud STT"]);
+  let relay = null;
+  if (online) {
+    try { relay = await api("/muse/relay-status", null, 3500); }
+    catch { /* reported below */ }
+  }
+  rows.push([!!relay?.connected,
+    "Relay agent " + (relay?.connected ? "connected, code ready"
+      : "offline"),
+    relay?.error || (relay?.log_tail || []).join(" | ")
+      || "check ~/.freefall/logs/relay.log"]);
   rows.push([true, "Settings storage: localStorage prototype",
     "shell: config file + Credential Manager for keys"]);
   const list = $("doctor-list"); list.innerHTML = "";
@@ -663,7 +851,7 @@ function liveCostPerMinute(model) {
 }
 let live = { on: false, state: "off", startedAt: 0, timer: null };
 const LIVE_STATE_LABEL = {
-  off: "Off. Start Live and just talk; Freefall hears you, sees the screen and acts while you speak.",
+  off: "Talk while it watches and acts",
   connecting: "Connecting to the Live model...",
   listening: "Listening. Talk naturally; it acts as you speak.",
   thinking: "Thinking...",
@@ -678,8 +866,13 @@ function setLiveState(state) {
   document.querySelectorAll("[data-live-chip]").forEach((c) =>
     c.classList.toggle("active", c.dataset.liveChip === state));
   setCompanion(state === "off" ? "idle" : state);
-  $("live-toggle").textContent = live.on ? "End Live" : "Start Live";
-  $("live-toggle").classList.toggle("danger", live.on);
+  $("live-toggle").checked = live.on;
+  $("live-extra").classList.toggle("hidden", !live.on && state === "off");
+  $("live-session-meta").classList.toggle("hidden", !live.on);
+  $("live-dot").className = "dot " + (live.on ? "orange" : "grey");
+  $("live-disclosure").classList.toggle("hidden", !live.on);
+  if (live.on) setStatus(state === "paused" ? "Waiting for you" :
+    state[0].toUpperCase() + state.slice(1), state === "paused" ? "amber" : "orange");
   $("live-interrupt").disabled = !live.on;
   $("live-stop").disabled = !live.on;
   renderLiveDisclosure();
@@ -688,7 +881,7 @@ function liveFeed(role, text) {
   const li = document.createElement("li");
   li.className = "live-feed-" + role;
   const who = document.createElement("strong");
-  who.textContent = { user: "You", agent: "Freefall", tool: "Action",
+  who.textContent = { user: "You", agent: "Nimbus", tool: "Action",
     system: "Live" }[role] || role;
   const body = document.createElement("span");
   body.textContent = " " + text;
@@ -726,9 +919,11 @@ function liveTick() {
 async function liveStart() {
   const p = LIVE_PROVIDERS[settings.liveProvider];
   if (settings.liveProvider === "muse") {
-    toast("Muse delegates from a Live model; pick one, or use Task mode");
+    $("live-toggle").checked = false;
+    toast("Muse delegates from a Live model; pick one in Settings > Voice");
     liveFeed("system", "Muse has no realtime voice backend. Pick a Live " +
       "model for the conversation; long jobs delegate to Muse as planner.");
+    showView("settings"); showPane("voice");
     return;
   }
   live.on = true; live.startedAt = Date.now();
@@ -834,7 +1029,7 @@ function bindLive() {
     saveSettings();
   };
   $("live-fetch-models").onclick = fetchLiveModels;
-  $("live-toggle").onclick = () => live.on ? liveEnd() : liveStart();
+  $("live-toggle").onchange = (e) => e.target.checked ? liveStart() : liveEnd();
   $("live-stop").onclick = () => liveEnd("stopped");
   $("live-interrupt").onclick = liveInterrupt;
   $("live-clear-feed").onclick = () => $("live-feed").innerHTML = "";
@@ -844,7 +1039,21 @@ function bindLive() {
 
 // ---- onboarding ---------------------------------------------------------
 let obStep = 0, obForce = false;
-const OB_STEPS = ["disclosure", "model", "permissions", "dry-run"];
+const OB_STEPS = ["welcome", "model", "disclosure", "permissions", "voice", "dry-run"];
+const OB_COPY = {
+  welcome: ["Talk, it clicks",
+    "Nimbus hears you, sees the screen and acts while you speak. Setup takes a minute; nothing is sent anywhere until you agree."],
+  model: ["Pick a model",
+    "Any provider works. Your key goes to Windows Credential Manager and is handed only to the brain on this PC."],
+  disclosure: ["What is sent, and to whom",
+    "Nothing leaves this PC until you agree."],
+  permissions: ["Let Nimbus see, hear and act",
+    "Each of these is used only while Nimbus is working for you."],
+  voice: ["Talk to it",
+    "Hold Ctrl+Space from any app, or turn on Live and just talk. Pick a speech model to keep your voice on this PC."],
+  "dry-run": ["Try it safely",
+    "A dry run on your real screen. It plans and clicks nothing."],
+};
 function startOnboarding(force = false) {
   obForce = force; obStep = 0;
   $("onboarding").classList.remove("hidden");
@@ -861,13 +1070,52 @@ async function endOnboarding() {
 }
 function renderOnboarding() {
   const step = OB_STEPS[obStep];
-  $("ob-step").textContent = `step ${obStep + 1} of ${OB_STEPS.length}`;
-  $("ob-back").disabled = obStep === 0;
-  $("ob-next").textContent = obStep === OB_STEPS.length - 1 ? "Finish" : "Continue";
+  $("ob-step").textContent = `Step ${obStep + 1} of ${OB_STEPS.length}`;
+  $("ob-dashes").innerHTML = OB_STEPS.map((_, i) =>
+    `<i class="${i < obStep ? "done" : i === obStep ? "now" : ""}"></i>`).join("");
+  $("ob-title").textContent = OB_COPY[step][0];
+  $("ob-subtitle").textContent = OB_COPY[step][1];
+  $("ob-back").style.visibility = obStep === 0 ? "hidden" : "";
+  $("ob-next").textContent = step === "disclosure" ? "I understand"
+    : obStep === OB_STEPS.length - 1 ? "Done" : "Continue";
   const body = $("ob-body");
+  if (step === "welcome") {
+    $("ob-next").disabled = false;
+    body.innerHTML = `<p class="ob-note">Live voice and screen, acting mid-sentence.
+      Talk over it to interrupt. Esc twice stops everything, always.</p>
+      <label class="check"><input type="checkbox" id="ob-autostart" ${settings.autostart ? "checked" : ""}>
+      Open Nimbus at login</label>`;
+    body.querySelector("#ob-autostart").onchange = (e) => {
+      settings.autostart = e.target.checked;
+      const el = $("set-autostart"); if (el) el.checked = settings.autostart;
+      saveSettings();
+    };
+  }
+  if (step === "voice") {
+    $("ob-next").disabled = false;
+    body.innerHTML = `
+      <label class="field-label" for="ob-stt">Speech model</label>
+      <select id="ob-stt" class="text-field">
+        <option value="local">On this PC (Whisper / Parakeet)</option>
+        <option value="cloud">Cloud speech model</option>
+        <option value="browser">Browser speech (prototype)</option>
+      </select>
+      <label class="check"><input type="checkbox" id="ob-spoken" ${settings.spoken ? "checked" : ""}>
+      Speak replies out loud</label>
+      <p class="ob-note">Answers also appear written on screen. The microphone
+      is open only while you hold the talk key, or while Live is on.</p>`;
+    const stt = body.querySelector("#ob-stt");
+    stt.value = settings.stt;
+    stt.onchange = () => { settings.stt = stt.value;
+      const el = $("set-stt"); if (el) el.value = settings.stt; saveSettings(); };
+    body.querySelector("#ob-spoken").onchange = (e) => {
+      settings.spoken = e.target.checked;
+      const el = $("set-spoken"); if (el) el.checked = settings.spoken;
+      saveSettings();
+    };
+  }
   if (step === "disclosure") {
-    body.innerHTML = `<h3>What Freefall does</h3>
-      <p>Talk or type, and Freefall acts on this computer: it sees the
+    body.innerHTML = `<p>Talk or type, and Nimbus acts on this computer: it sees the
       screen, plans clicks and keys, and asks before anything that sends,
       deletes, pays, or enters credentials.</p>
       <p>While a task runs, screen frames, your task text and the target
@@ -876,7 +1124,7 @@ function renderOnboarding() {
       values are never read or sent. No telemetry. Esc twice stops
       everything, and dry-run is always the default.</p>
       <label class="check"><input type="checkbox" id="ob-accept">
-      I understand what leaves this computer</label>`;
+      I understand what is sent, and to whom</label>`;
     $("ob-next").disabled = true;
     body.querySelector("#ob-accept").onchange = (e) =>
       $("ob-next").disabled = !e.target.checked;
@@ -888,27 +1136,38 @@ function renderOnboarding() {
         value="${id}" ${settings.provider === id ? "checked" : ""}>
         <strong>${p.label}</strong><div class="muted">${p.note || ""}</div>
       </label>`).join("");
-    body.innerHTML = `<h3>Pick a planner</h3>
-      <p class="muted">Nothing is assumed. Start with no key, sign in with
-      an account you already have, paste any provider's key, or run a
-      local model.</p>${cards}
+    body.innerHTML = `
+      <div class="ob-provider-row">
+        <select id="ob-provider-select" class="text-field" aria-label="Provider">
+          ${Object.entries(PROVIDERS).map(([id, p]) =>
+            `<option value="${id}" ${settings.provider === id ? "selected" : ""}>${p.label}</option>`).join("")}
+        </select>
+        <input id="ob-model-top" class="text-field grow" value="${settings.model}"
+          placeholder="model" aria-label="Model">
+      </div>
+      <p class="ob-note" id="ob-provider-note"></p>
+      <details><summary class="fineprint">All planner options</summary>${cards}</details>
       <div id="ob-login" class="row hidden">
-        <button id="ob-login-btn">Sign in with ChatGPT</button>
+        <button id="ob-login-btn" class="secondary-btn">Sign in with ChatGPT</button>
         <span class="muted">Official Codex browser login, run by the shell.</span></div>
       <label class="field-label" for="ob-key">API key (key providers only)</label>
-      <input id="ob-key" type="password" autocomplete="off"
+      <input id="ob-key" class="text-field" type="password" autocomplete="off"
         placeholder="Credential Manager in the shell; never saved here">
       <label class="field-label" for="ob-base">Base URL (custom / local)</label>
-      <input id="ob-base" value="${settings.baseUrl}">
-      <div class="row"><button id="ob-fetch">Fetch models</button>
-      <input id="ob-search" placeholder="search models" class="grow">
+      <input id="ob-base" class="text-field" value="${settings.baseUrl}">
+      <div class="row"><button id="ob-fetch" class="secondary-btn">Fetch models</button>
+      <input id="ob-search" class="text-field grow" placeholder="search models" class="grow">
       <span id="ob-fetch-status" class="muted"></span></div>
       <ul id="ob-model-list"></ul>
       <label class="field-label" for="ob-model">Model id</label>
-      <input id="ob-model" value="${settings.model}">`;
+      <input id="ob-model" class="text-field" value="${settings.model}">`;
     const sync = () => {
       settings.provider = body.querySelector(
         'input[name="ob-provider"]:checked').value;
+      body.querySelector("#ob-provider-select").value = settings.provider;
+      body.querySelector("#ob-provider-note").textContent =
+        PROVIDERS[settings.provider].note ||
+        "Fetch its model list with your key, then pick one.";
       body.querySelector("#ob-login").classList.toggle("hidden",
         !PROVIDERS[settings.provider].login);
       body.querySelector("#ob-key").disabled =
@@ -916,6 +1175,15 @@ function renderOnboarding() {
     };
     body.querySelectorAll('input[name="ob-provider"]')
       .forEach((r) => r.onchange = sync);
+    body.querySelector("#ob-provider-select").onchange = (e) => {
+      body.querySelector(
+        `input[name="ob-provider"][value="${e.target.value}"]`).checked = true;
+      sync();
+    };
+    body.querySelector("#ob-model-top").onchange = (e) => {
+      settings.model = e.target.value.trim();
+      body.querySelector("#ob-model").value = settings.model;
+    };
     sync();
     body.querySelector("#ob-login-btn").onclick = () =>
       toast("Shell stub: starts the official Codex browser login.");
@@ -932,9 +1200,10 @@ function renderOnboarding() {
               x.id.toLowerCase().includes(f.toLowerCase())).slice(0, 60)) {
             const li = document.createElement("li");
             const b = document.createElement("button");
-            b.textContent = m.id; b.className = "ghost";
+            b.textContent = m.id; b.className = "link-btn";
             b.onclick = () => { settings.model = m.id;
-              body.querySelector("#ob-model").value = m.id; };
+              body.querySelector("#ob-model").value = m.id;
+              body.querySelector("#ob-model-top").value = m.id; };
             li.appendChild(b);
             for (const badge of modelBadges(m)) {
               const s = document.createElement("span");
@@ -955,12 +1224,12 @@ function renderOnboarding() {
   }
   if (step === "permissions") {
     $("ob-next").disabled = false;
-    body.innerHTML = `<h3>Permissions on Windows</h3>
+    body.innerHTML = `
       <ul>
       <li><strong>Screen capture</strong>: Windows draws a yellow border
       around what is shared, only while a task runs.</li>
       <li><strong>Accessibility (UI Automation)</strong>: reads the target
-      app's controls so Freefall can press and type without guessing.
+      app's controls so Nimbus can press and type without guessing.
       Password fields are never read.</li>
       <li><strong>Input</strong>: Background mode never moves your pointer.
       Drive mode uses real mouse/keyboard only with your consent.</li>
@@ -971,17 +1240,16 @@ function renderOnboarding() {
   }
   if (step === "dry-run") {
     $("ob-next").disabled = false;
-    body.innerHTML = `<h3>See it work first</h3>
-      <p>A dry run on your real screen: Freefall plans "scroll down" and
+    body.innerHTML = `<p>A dry run on your real screen: Nimbus plans "scroll down" and
       shows what it would do. It clicks nothing and needs no key.</p>
-      <button id="ob-dryrun" class="primary">Run the dry run</button>
+      <button id="ob-dryrun" class="primary-btn">Run the dry run</button>
       <pre id="ob-dryrun-log"></pre>`;
     body.querySelector("#ob-dryrun").onclick = async () => {
       const out = body.querySelector("#ob-dryrun-log");
       out.textContent = "sending...";
       await sendTask("scroll down", "dry-run", "");
       out.textContent = agentOnline
-        ? "sent to the agent; watch Activity in the Ask tab."
+        ? "sent to the agent; watch Now in the popover."
         : "agent offline, saved to history. Start the agent and run it from History.";
     };
   }
@@ -997,18 +1265,47 @@ function bindOnboarding() {
 }
 
 // ---- init ----------------------------------------------------------------
+function showView(name) {
+  document.querySelectorAll(".view").forEach((v) =>
+    v.classList.toggle("active", v.id === "view-" + name));
+  document.querySelectorAll("#tabs button").forEach((x) =>
+    x.classList.toggle("active", x.dataset.view === name));
+}
+function showPane(name) {
+  document.querySelectorAll("#settings-nav button").forEach((b) =>
+    b.classList.toggle("active", b.dataset.pane === name));
+  document.querySelectorAll("[data-pane-body]").forEach((p) =>
+    p.classList.toggle("active", p.dataset.paneBody === name));
+  $("settings-title").textContent =
+    name[0].toUpperCase() + name.slice(1);
+  if (name === "doctor") runDoctor();
+}
 function init() {
   document.querySelectorAll("#tabs button").forEach((b) => {
-    b.onclick = () => {
-      document.querySelectorAll("#tabs button").forEach((x) =>
-        x.classList.toggle("active", x === b));
-      document.querySelectorAll(".view").forEach((v) =>
-        v.classList.toggle("active", v.id === "view-" + b.dataset.view));
-      if (b.dataset.view === "doctor") runDoctor();
-    };
+    b.onclick = () => showView(b.dataset.view);
   });
+  document.querySelectorAll("[data-goto]").forEach((b) => {
+    b.onclick = () => showView(b.dataset.goto);
+  });
+  $("open-muse").onclick = () => { showView("settings"); showPane("remote"); };
+  $("open-settings").onclick = () => showView("settings");
+  document.querySelectorAll("#settings-nav button").forEach((b) => {
+    b.onclick = () => showPane(b.dataset.pane);
+  });
+  $("quit-btn").onclick = async () => {
+    await stopAll();
+    try { window.close(); } catch { /* browser console */ }
+    toast("Stopped. Close the window to quit.");
+  };
   document.querySelectorAll("#mode-picker button").forEach((b) => {
-    b.onclick = () => { settings.mode = b.dataset.mode; saveSettings(); renderMode(); };
+    b.onclick = () => {
+      settings.mode = b.dataset.mode;
+      if (settings.mode === "background" && currentScope() !== "private") {
+        settings.scope = "private";
+        document.querySelector('input[name="scope"][value="private"]').checked = true;
+      }
+      saveSettings(); renderMode();
+    };
   });
   document.querySelectorAll('input[name="scope"]').forEach((r) => {
     r.checked = r.value === settings.scope;
@@ -1025,7 +1322,7 @@ function init() {
     currentScope() === "private" || settings.mode === "background"
       ? $("private-app").value.trim() : "");
   $("ask").addEventListener("keydown", (e) => {
-    if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) $("send-task").click();
+    if (e.key === "Enter") { $("send-task").click(); $("ask").value = ""; }
   });
   $("global-stop").onclick = stopAll;
   $("remote-stop").onclick = stopAll;
@@ -1035,13 +1332,64 @@ function init() {
   buildCompanionStates();
 
   $("remote-agent-url").value = settings.agentUrl;
+  // Sign in with Muse: code/state from relay-status via muse_agent.
+  async function refreshMuseSignIn() {
+    try {
+      const st = await api("/muse/relay-status", null, 3500);
+      const conn = st.connected_to_muse;
+      $("muse-signin-connected").classList.toggle("hidden", !conn);
+      $("muse-signin-waiting").classList.toggle("hidden", !!conn);
+      $("muse-connect").classList.toggle("hidden", !!conn);
+      if (conn) {
+        $("muse-connected-detail").textContent =
+          `Scopes: ${(conn.scopes || []).join(", ")} · expires ` +
+          new Date(conn.expires_at * 1000).toLocaleTimeString();
+        $("muse-signin-status").textContent = "connected";
+      } else {
+        const code = st.login_code || "----";
+        $("muse-login-code").textContent = code;
+        $("muse-code-inline").textContent = code;
+        $("muse-code-expiry").textContent = st.login_code_expires_at
+          ? "expires " + new Date(st.login_code_expires_at * 1000)
+              .toLocaleTimeString() : "";
+        $("muse-signin-status").textContent =
+          st.sign_in_state === "awaiting_confirm"
+            ? "Muse approved, confirm here"
+            : st.connected ? "waiting for Muse"
+            : st.error ? "relay error: " + st.error
+            : "relay agent offline (see Doctor)";
+        $("muse-signin-status").title =
+          (st.log_tail || []).join("\n");
+      }
+    } catch (e) {
+      $("muse-signin-status").textContent =
+        "agent unreachable: " + (e.message || e);
+    }
+  }
+  refreshMuseSignIn();
+  setInterval(refreshMuseSignIn, 3000);
+  $("muse-connect").onclick = async () => {
+    await api("/muse/relay-command", { action: "new_code" }).catch(() => {});
+    toast("New login code requested");
+    setTimeout(refreshMuseSignIn, 1500);
+  };
+  $("muse-revoke").onclick = async () => {
+    try { await api("/muse/relay-command", { action: "revoke" }); toast("Revocation requested"); }
+    catch { toast("Could not revoke. Press Esc twice."); }
+    setTimeout(refreshMuseSignIn, 1500);
+  };
+  $("muse-copy-code").onclick = async () => {
+    const code = $("muse-login-code").textContent;
+    try { await navigator.clipboard.writeText(code); toast("Code copied"); }
+    catch { toast(code); }
+  };
   $("remote-connect").onclick = async () => {
     settings.agentUrl = $("remote-agent-url").value.trim();
     $("set-agent-url").value = settings.agentUrl;
     saveSettings();
     // Pairing code is collected for the relay flow; muse_agent.py does
     // not validate it yet, session approval happens on the laptop.
-    const code = $("pairing-code").value.trim();
+    const code = $("muse-login-code")?.textContent.trim();
     const ok = await refreshStatus();
     toast(ok ? "Connected" + (code ? " (pairing code noted, agent approval still applies)" : "")
              : "Agent unreachable");
@@ -1050,7 +1398,7 @@ function init() {
     $("remote-mode").value, $("remote-private").value.trim());
   $("planner-poll").onchange = (e) => {
     pollingPlanner = e.target.checked;
-    if (pollingPlanner) plannerPollLoop();
+    if (pollingPlanner && !tauriInvoke) plannerPollLoop();
   };
   $("planner-submit").onclick = submitPlan;
   document.querySelectorAll("[data-insert]").forEach((b) => {

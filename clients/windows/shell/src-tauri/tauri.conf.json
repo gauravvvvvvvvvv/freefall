@@ -3,21 +3,13 @@
  "app": {
   "windows": [
    {
-    "height": 640,
+    "height": 716,
     "label": "main",
-    "title": "Freefall",
-    "width": 420
-   },
-   {
-    "alwaysOnTop": true,
-    "decorations": false,
-    "label": "overlay",
-    "skipTaskbar": true,
-    "title": "Freefall companion",
-    "transparent": true,
-    "visible": false
+    "title": "Nimbus",
+    "width": 444
    }
-  ]
+  ],
+  "withGlobalTauri": true
  },
  "build": {
   "devUrl": "http://localhost:5173",
@@ -29,7 +21,12 @@
    "msi"
   ],
   "resources": {
-   "agent/muse_agent.py": "agent/muse_agent.py"
+   "agent/muse_agent.py": "agent/muse_agent.py",
+   "agent/relay_agent.py": "agent/relay_agent.py",
+   "agent/login.py": "agent/login.py",
+   "agent/providers.py": "agent/providers.py",
+   "agent/e2e.py": "agent/e2e.py",
+   "agent/vendor/": "agent/vendor/"
   },
   "windows": {},
   "icon": [
